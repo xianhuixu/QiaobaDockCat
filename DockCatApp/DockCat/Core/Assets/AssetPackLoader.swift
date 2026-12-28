@@ -30,7 +30,7 @@ struct AssetPackValidationReport {
 }
 
 final class AssetPackLoader {
-    private static let defaultPackID = "default-lizz"
+    private static let defaultPackID = "default-qiaoba"
 
     private let fileManager: FileManager
     private let bundle: Bundle
@@ -44,7 +44,7 @@ final class AssetPackLoader {
 
     func loadSelectedPack(selectedID: String) -> CatAssetPack {
         prepareCustomPacksDirectory()
-        if selectedID == Self.defaultPackID {
+        if selectedID == Self.defaultPackID || selectedID == "default-lizz" {
             return loadDefaultPack()
         }
         if let custom = customPacks(allowIncomplete: true).first(where: { $0.id == selectedID }) {
@@ -61,15 +61,15 @@ final class AssetPackLoader {
         }
 
         let fallbackManifest = AssetManifest(
-            id: "default-lizz",
-            name: "Lizz",
+            id: "default-qiaoba",
+            name: "乔巴",
             author: "Auwuua",
-            canvasWidth: 1280,
-            canvasHeight: 1280,
+            canvasWidth: 1120,
+            canvasHeight: 680,
             defaultAnchor: .init(x: 0.5, y: 0.88),
             poses: .init(resting: "poses/resting", held: "poses/held", dialogue: "poses/dialogue", transition: "poses/transition"),
             animations: .init(
-                walk: .init(fps: 3, frames: [])
+                walk: .init(fps: 4, frames: [])
             )
         )
         return CatAssetPack(manifest: fallbackManifest, rootURL: defaultPackCandidates().first ?? URL(fileURLWithPath: "/"))

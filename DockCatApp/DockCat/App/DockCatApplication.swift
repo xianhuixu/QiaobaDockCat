@@ -1,5 +1,4 @@
 import AppKit
-import UniformTypeIdentifiers
 
 @MainActor
 final class DockCatApplication: NSObject, NSApplicationDelegate {
@@ -8,16 +7,16 @@ final class DockCatApplication: NSObject, NSApplicationDelegate {
     private let collectableInventoryStore = CollectableInventoryStore()
     private let userDataBackupStore = UserDataBackupStore()
     private let outingCatalogLoader = OutingCatalogLoader()
-    private let giftCodeRedeemer = GiftCodeRedeemer()
-    private let outingWakeResolver = OutingWakeResolver()
     private let assetLoader = AssetPackLoader()
     private let stateScheduler = StateScheduler()
     private let dockObserver = DockObserver()
     private let appIconStore = AppIconStore()
     private let iconController = AppIconController()
-    private let dockMenuController = DockMenuController()
-    private let catMenuController = CatMenuController()
-    private let walkAnimator = SpriteAnimator()
+    private let menuCoordinator = AppMenuCoordinator()
+    private let behaviorDirector = CatBehaviorDirector()
+    private let typingQuietMonitor = TypingQuietMonitor()
+    private var lastSleepCornerIsLeft: Bool?
+    private var nextActionShouldWhisper = false
 
     private var settings: AppSettings = .defaults
     private var activitySpace = DockGeometry.currentActivitySpace(
@@ -32,25 +31,21 @@ final class DockCatApplication: NSObject, NSApplicationDelegate {
     private var catWindow: CatWindowController!
     private var interactionController: CatInteractionController!
     private var stateMachine: CatStateMachine!
-    private var reminderScheduler: ReminderScheduler!
     private var settingsWindowController: SettingsWindowController!
     private var usageSessionTracker: UsageSessionTracker!
-    private var reminderTimer: Timer?
-    private var outingTimer: Timer?
+    private var motionController: CatMotionController!
+    private var outingCoordinator: OutingAndGiftCoordinator!
+    private var companionCoordinator: CompanionExperienceCoordinator!
+    private var memoryPressureSource: DispatchSourceMemoryPressure?
     private var startupTimer: Timer?
-    private var walkMovementTimer: Timer?
     private var stateEndDate: Date?
-    private var walkDirection: CGFloat = 1
-    private var pendingOutingDuration: TimeInterval?
-    private var pendingOutingReturnReward: OutingReward?
     private var shouldUseStartPositionForNextTransition = false
-    private var giftCodeInputWindow: NSWindow?
-    private var giftCodeSuccessWindow: NSWindow?
-    private var giftCodeCallbackTargets: [CallbackTarget] = []
 
     private var strings: AppStrings {
         AppStrings(language: settings.language)
     }
+
+    // MARK: - NSApplicationDelegate
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         RuntimeDiagnostics.record("applicationDidFinishLaunching")
@@ -59,14 +54,21 @@ final class DockCatApplication: NSObject, NSApplicationDelegate {
         outingCatalog = outingCatalogLoader.loadCatalog()
         collectableInventory = collectableInventoryStore.load()
         configureUsageSessionTracker()
+
         assetLoader.prepareCustomPacksDirectory(refreshDefaultPackBackup: true)
         defaultAssetPack = assetLoader.loadDefaultPack()
         assetPack = assetLoader.loadSelectedPack(selectedID: settings.selectedAssetPackID)
         RuntimeDiagnostics.record("loaded assetPack id=\(assetPack.id) root=\(assetPack.rootURL.path)")
+
         iconController.updateIconSource(appIconStore.prepareActiveIconSource(selectedPack: assetPack))
         iconController.applyPersistentFileIconIfNeeded()
+
         renderer = PoseRenderer(pack: assetPack, fallbackPack: defaultAssetPack)
-        reminderScheduler = ReminderScheduler(settings: settings)
+        renderer.updateDecodeBudget(
+            scalePercent: settings.catScalePercent,
+            backingScale: NSScreen.main?.backingScaleFactor ?? 2.0
+        )
+
         catWindow = CatWindowController()
         settingsWindowController = SettingsWindowController(
             store: settingsStore,
@@ -74,100 +76,60 @@ final class DockCatApplication: NSObject, NSApplicationDelegate {
             usageStatistics: usageSessionTracker.snapshot,
             outingCatalog: outingCatalog,
             collectableInventory: collectableInventory,
-            dialogueImage: renderer.randomPose(for: .dialogue).image
+            dialogueImage: nil
         )
         configureSettingsAssetPackActions()
+        catWindow.setLogicalCanvasSize(renderer.logicalCanvasSize)
         catWindow.setImageScale(percent: settings.catScalePercent)
+
         configureStateMachine()
+        configureMotionController()
+        configureCoordinators()
+        configureMemoryPressureMonitor()
+        // Pre-decode only immediate startup clips so cold-start RAM & CPU stay ultra-low.
+        renderer.predecodeAnimations(["walk", "idle"])
+
         configureInteraction()
         configureMenus()
-        configureApplicationMenu()
         configureDockObserver()
         RuntimeDiagnostics.record("activitySpace frame=\(activitySpace.screenFrame) visible=\(activitySpace.visibleFrame) edge=\(activitySpace.dockEdge) entrance=\(activitySpace.entrancePoint)")
+
         iconController.showSleepIcon()
         catWindow.hide()
+        companionCoordinator.configure()
+
 #if DEBUG
-        if showDebugOutingGiftPreviewIfRequested() {
-            startReminderPolling()
+        if outingCoordinator.showDebugOutingGiftPreviewIfRequested() {
             return
         }
 #endif
-        if !restoreActiveOutingIfNeeded() {
+        if !outingCoordinator.restoreActiveOutingIfNeeded() {
             scheduleStartupStretch()
         }
-        if !stateMachine.state.isOuting {
-            startReminderPolling()
-        }
+        configureBehaviorDirector()
+        configureTypingQuietMonitor()
     }
 
     func applicationWillTerminate(_ notification: Notification) {
         iconController.showSleepIcon()
-        clearInterruptedOutingIfNeeded()
+        outingCoordinator?.clearInterruptedOutingIfNeeded()
+        outingCoordinator?.stop()
+        companionCoordinator?.stop()
+        behaviorDirector.pause()
+        typingQuietMonitor.stop()
+        memoryPressureSource?.cancel()
+        memoryPressureSource = nil
         startupTimer?.invalidate()
-        reminderTimer?.invalidate()
-        outingTimer?.invalidate()
-        stopWalk()
-        usageSessionTracker.stop()
+        motionController?.stopAll()
+        usageSessionTracker?.stop()
         removeUsageSessionObservers()
     }
 
-    private func clearInterruptedOutingIfNeeded() {
-        guard case .outing = stateMachine.state else {
-            return
-        }
-        settings.activeOutingEndDate = nil
-        settings.activeOutingDuration = nil
-        settingsStore.save(settings)
-        pendingOutingDuration = nil
-        pendingOutingReturnReward = nil
-    }
-
     func applicationDockMenu(_ sender: NSApplication) -> NSMenu? {
-        dockMenuController.applicationDockMenu(sender)
+        menuCoordinator.applicationDockMenu(sender)
     }
 
-#if DEBUG
-    private func showDebugOutingGiftPreviewIfRequested() -> Bool {
-        guard let collectableID = debugOutingGiftPreviewID() else {
-            return false
-        }
-        guard let collectable = outingCatalog.collectables.first(where: { $0.id == collectableID }) else {
-            DockCatLog.app.warning("Debug outing gift preview collectable not found: \(collectableID)")
-            return false
-        }
-        let pose = renderer.randomPose(for: .dialogue)
-        let point = startPositionAnchor()
-        stateMachine.updateVisiblePosition(point)
-        catWindow.setImage(pose.image, mirrored: pose.mirrored)
-        catWindow.show(at: point)
-        catWindow.showImageBubble(
-            message: strings.outingReturnCollectable(salutation: settings.userSalutation),
-            image: collectableImage(collectable),
-            imageTitle: strings.collectableName(collectable),
-            primaryTitle: strings.receiveGift,
-            onPrimary: { [weak self] in
-                self?.catWindow.hideBubble()
-            }
-        )
-        RuntimeDiagnostics.record("debug outing gift preview collectableID=\(collectableID)")
-        return true
-    }
-
-    private func debugOutingGiftPreviewID() -> String? {
-        let arguments = ProcessInfo.processInfo.arguments
-        let flag = "--preview-outing-gift"
-        for (index, argument) in arguments.enumerated() {
-            if argument == flag, arguments.indices.contains(index + 1) {
-                return arguments[index + 1]
-            }
-            if argument.hasPrefix("\(flag)=") {
-                let value = String(argument.dropFirst(flag.count + 1))
-                return value.isEmpty ? nil : value
-            }
-        }
-        return nil
-    }
-#endif
+    // MARK: - Setup & Wiring
 
     private func configureStateMachine() {
         stateMachine = CatStateMachine(
@@ -189,27 +151,142 @@ final class DockCatApplication: NSObject, NSApplicationDelegate {
         )
         stateMachine.onTransition = { [weak self] _, newState in
             self?.stateScheduler.cancel()
-            self?.stopWalk()
+            self?.motionController?.stopAll()
             self?.stateEndDate = nil
             self?.applyState(newState)
         }
         stateMachine.onDurationScheduled = { [weak self] state, duration in
             self?.stateEndDate = Date().addingTimeInterval(duration)
             self?.stateScheduler.schedule(after: duration) { [weak self] in
-                guard let self else { return }
-                self.stateMachine.finishScheduledState(state)
+                self?.stateMachine.finishScheduledState(state)
             }
         }
     }
 
+    private func configureMotionController() {
+        motionController = CatMotionController(
+            renderer: renderer,
+            assetPack: assetPack,
+            catWindow: catWindow,
+            stateMachine: stateMachine,
+            settingsProvider: { [weak self] in self?.settings ?? .defaults },
+            activitySpaceProvider: { [weak self] in
+                self?.activitySpace ?? DockGeometry.currentActivitySpace(
+                    activityDisplayID: AppSettings.defaults.activityDisplayID,
+                    startPositionPercent: AppSettings.defaults.startPositionPercent
+                )
+            },
+            clampedPointProvider: { [weak self] point in
+                self?.clampedCatPoint(point) ?? point
+            },
+            outingReturnTargetProvider: { [weak self] in
+                self?.startPositionAnchor() ?? .zero
+            }
+        )
+    }
+
+    private func configureCoordinators() {
+        outingCoordinator = OutingAndGiftCoordinator(
+            context: .init(
+                settings: { [weak self] in self?.settings ?? .defaults },
+                updateSettings: { [weak self] mutate in
+                    guard let self else { return }
+                    mutate(&self.settings)
+                },
+                strings: { [weak self] in self?.strings ?? AppStrings(language: .chinese) },
+                collectableInventory: { [weak self] in self?.collectableInventory ?? .empty },
+                updateCollectableInventory: { [weak self] mutate in
+                    guard let self else { return }
+                    mutate(&self.collectableInventory)
+                },
+                outingCatalog: { [weak self] in self?.outingCatalog ?? .empty },
+                renderer: { [weak self] in self!.renderer },
+                catWindow: { [weak self] in self!.catWindow },
+                motionController: { [weak self] in self!.motionController },
+                stateMachine: { [weak self] in self!.stateMachine },
+                usageSessionTracker: { [weak self] in self!.usageSessionTracker },
+                settingsWindowController: { [weak self] in self!.settingsWindowController },
+                clampedCatPoint: { [weak self] pt in self?.clampedCatPoint(pt) ?? pt },
+                startPositionAnchor: { [weak self] in self?.startPositionAnchor() ?? .zero },
+                onSaveBackup: { [weak self] in self?.saveUserDataBackup() },
+                onClearCachesForAway: { [weak self] in
+                    self?.renderer.clearVolatileCaches()
+                    self?.catWindow.clearImageCache()
+                }
+            ),
+            settingsStore: settingsStore,
+            usageStatisticsStore: usageStatisticsStore,
+            collectableInventoryStore: collectableInventoryStore,
+            userDataBackupStore: userDataBackupStore
+        )
+
+        companionCoordinator = CompanionExperienceCoordinator(
+            context: .init(
+                settings: { [weak self] in self?.settings ?? .defaults },
+                renderer: { [weak self] in self!.renderer },
+                catWindow: { [weak self] in self!.catWindow },
+                motionController: { [weak self] in self!.motionController },
+                stateMachine: { [weak self] in self!.stateMachine },
+                stateScheduler: { [weak self] in self!.stateScheduler },
+                usageSessionTracker: { [weak self] in self!.usageSessionTracker },
+                clampedCatPoint: { [weak self] pt in self?.clampedCatPoint(pt) ?? pt },
+                currentCatScreenFrame: { [weak self] in self?.currentCatScreenFrame() ?? .zero },
+                onApplyState: { [weak self] state in self?.applyState(state) },
+                onClearStateEndDate: { [weak self] in self?.stateEndDate = nil },
+                onSyncBehaviorDirectorGate: { [weak self] in self?.syncBehaviorDirectorGate() },
+                onSaveBackup: { [weak self] in self?.saveUserDataBackup() },
+                onPetCat: { [weak self] in self?.petCat() },
+                onShowSettings: { [weak self] in self?.showSettings() },
+                onBringCatToFront: { [weak self] in self?.bringCatToFront() },
+                onTriggerSpontaneousAction: { [weak self] action, duration in
+                    self?.behaviorDirector.triggerManualAction(action, duration: duration)
+                },
+                onSetScreenEdgesEnabled: { [weak self] enabled in self?.setScreenEdgesEnabled(enabled) },
+                onAdjustCatScale: { [weak self] delta, explicit in
+                    self?.adjustCatScale(delta: delta, explicitPercent: explicit) ?? 26
+                },
+                onBeginOuting: { [weak self] in self?.beginOutingFlow() },
+                onRecallOuting: { [weak self] in self?.outingCoordinator.showRecallConfirmation() }
+            )
+        )
+    }
+
+    private func configureMemoryPressureMonitor() {
+        let source = DispatchSource.makeMemoryPressureSource(eventMask: [.warning, .critical], queue: .main)
+        source.setEventHandler { [weak self] in
+            MainActor.assumeIsolated {
+                self?.renderer?.clearVolatileCaches()
+                self?.catWindow?.clearImageCache()
+            }
+        }
+        memoryPressureSource = source
+        source.resume()
+    }
+
     private func configureInteraction() {
         interactionController = CatInteractionController(catView: catWindow.catView)
+        interactionController.onClick = { [weak self] _ in
+            self?.companionCoordinator.toggleQuickHub()
+        }
         interactionController.onContextMenu = { [weak self] event in
             guard let self else { return }
-            self.catMenuController.show(snapshot: self.statusSnapshot(), language: self.settings.language, at: event, in: self.catWindow.catView)
+            self.companionCoordinator.hideQuickHub()
+            self.menuCoordinator.showContextMenu(
+                snapshot: self.statusSnapshot(),
+                language: self.settings.language,
+                screenEdgesEnabled: self.settings.catActivityScope == .screenEdges,
+                at: event,
+                in: self.catWindow.catView
+            )
         }
         interactionController.onBeginDrag = { [weak self] in
-            self?.stateMachine.beginDrag()
+            guard let self else { return }
+            self.companionCoordinator.dismissTransientBubbleForUserAction()
+            self.companionCoordinator.hideQuickHub()
+            if self.catWindow.surfaceEdge != .bottom {
+                self.motionController.setPerimeterEdge(.bottom)
+            }
+            self.stateMachine.beginDrag()
         }
         interactionController.onDrag = { [weak self] point in
             guard let self else { return }
@@ -223,7 +300,9 @@ final class DockCatApplication: NSObject, NSApplicationDelegate {
             if case .outing(.returning) = self.stateMachine.state {
                 return
             }
-            let clamped = self.clampedCatPoint(point)
+            let clamped = (self.settings.catActivityScope == .screenEdges)
+                ? self.activitySpace.desktopClampedPoint(point, contentSize: self.catWindow.catFrameSize)
+                : self.clampedCatPoint(point)
             self.stateMachine.updateVisiblePosition(clamped)
             self.catWindow.setAnchor(clamped)
         }
@@ -239,7 +318,15 @@ final class DockCatApplication: NSObject, NSApplicationDelegate {
             if case .outing(.returning) = self.stateMachine.state {
                 return
             }
-            let clamped = self.clampedCatPoint(point)
+            let clamped: CGPoint
+            if self.settings.catActivityScope == .screenEdges {
+                let snapped = self.activitySpace.nearestPerimeterEdge(for: point, catFrameSize: self.catWindow.catFrameSize)
+                self.motionController.setPerimeterEdge(snapped.edge)
+                let finalCoord: CGFloat = snapped.edge.isVertical ? point.y : point.x
+                clamped = self.activitySpace.perimeterPoint(on: snapped.edge, coord: finalCoord, catFrameSize: self.catWindow.catFrameSize)
+            } else {
+                clamped = self.clampedCatPoint(point)
+            }
             if case .dragged = self.stateMachine.state {
                 self.stateMachine.endDrag(at: clamped)
             } else {
@@ -250,19 +337,22 @@ final class DockCatApplication: NSObject, NSApplicationDelegate {
     }
 
     private func configureMenus() {
-        catMenuController.onPet = { [weak self] in self?.petCat() }
-        catMenuController.onOuting = { [weak self] in self?.stateMachine.beginOutingPrompt() }
-        catMenuController.onSettings = { [weak self] in self?.showSettings() }
-        catMenuController.onSleep = { NSApplication.shared.terminate(nil) }
-
-        dockMenuController.stateProvider = { [weak self] in self?.stateMachine.state ?? .resting }
-        dockMenuController.statusProvider = { [weak self] in self?.statusSnapshot() }
-        dockMenuController.settingsProvider = { [weak self] in self?.settings ?? .defaults }
-        dockMenuController.onPet = { [weak self] in self?.petCat() }
-        dockMenuController.onOuting = { [weak self] in self?.stateMachine.beginOutingPrompt() }
-        dockMenuController.onRecall = { [weak self] in self?.showRecallConfirmation() }
-        dockMenuController.onSettings = { [weak self] in self?.showSettings() }
-        dockMenuController.onSleep = { NSApplication.shared.terminate(nil) }
+        menuCoordinator.configure(actions: .init(
+            stateProvider: { [weak self] in self?.stateMachine.state ?? .resting },
+            statusProvider: { [weak self] in self?.statusSnapshot() ?? CatStatusSnapshot(state: .resting, stateEndDate: nil, outingEndDate: nil) },
+            settingsProvider: { [weak self] in self?.settings ?? .defaults },
+            onPet: { [weak self] in self?.petCat() },
+            onPlayAction: { [weak self] in self?.playRandomAction() },
+            onToggleScreenEdges: { [weak self] in self?.toggleScreenEdgesMode() },
+            onOuting: { [weak self] in self?.beginOutingFlow() },
+            onRecall: { [weak self] in self?.outingCoordinator.showRecallConfirmation() },
+            onSettings: { [weak self] in self?.showSettings() },
+            onOpenKimi: { [weak self] in self?.companionCoordinator.openKimiChat() },
+            onOpenQuickNote: { [weak self] in self?.companionCoordinator.openQuickNote() },
+            onOpenAppLauncher: { [weak self] in self?.companionCoordinator.openAppLauncher() },
+            onOpenHealthCenter: { [weak self] in self?.companionCoordinator.openHealthCenter() },
+            onToggleQuickHub: { [weak self] in self?.companionCoordinator.toggleQuickHub() }
+        ))
 
         settingsWindowController.onSave = { [weak self] updated in
             guard let self else { return }
@@ -270,36 +360,37 @@ final class DockCatApplication: NSObject, NSApplicationDelegate {
             let previousCatActivityScope = self.settings.catActivityScope
             let previousLanguage = self.settings.language
             self.settings = updated
-            self.reminderScheduler.updateSettings(updated)
+            self.companionCoordinator.applySettings(updated)
             if updated.language != previousLanguage {
-                self.configureApplicationMenu()
+                self.menuCoordinator.rebuildApplicationMenu(language: updated.language)
             }
             if updated.selectedAssetPackID != previousAssetPackID {
                 self.reloadSelectedAssetPack()
                 self.applyState(self.stateMachine.state)
             }
+            self.renderer.updateDecodeBudget(
+                scalePercent: updated.catScalePercent,
+                backingScale: self.catWindow.panel.backingScaleFactor
+            )
             self.catWindow.setImageScale(percent: updated.catScalePercent)
             self.activitySpace = self.currentActivitySpace()
-            let shouldResetPosition = previousCatActivityScope == .desktop && updated.catActivityScope == .dockEdge
+            if updated.catActivityScope != .screenEdges {
+                self.motionController.setPerimeterEdge(.bottom)
+            }
+            let shouldResetPosition = previousCatActivityScope != updated.catActivityScope && updated.catActivityScope == .dockEdge
             let point = shouldResetPosition ? self.startPositionAnchor() : self.clampedCatPoint(self.stateMachine.position)
             self.updateCurrentPositionPreservingState(point)
+            if previousCatActivityScope != updated.catActivityScope, case .walking = self.stateMachine.state {
+                self.applyState(.walking)
+            }
             self.updateStateMachineParameters()
             self.saveUserDataBackup()
         }
     }
 
-    private func saveUserDataBackup() {
-        userDataBackupStore.save(
-            settings: settings,
-            usageStatistics: usageSessionTracker.snapshot,
-            collectableInventory: collectableInventory
-        )
-    }
-
     private func configureSettingsAssetPackActions() {
         settingsWindowController.assetPackIDsProvider = { [weak self] in
-            guard let self else { return [] }
-            return self.assetLoader.customPackIDs()
+            self?.assetLoader.customPackIDs() ?? []
         }
         settingsWindowController.onOpenAssetPacksFolder = { [weak self] in
             guard let self else { return }
@@ -307,10 +398,10 @@ final class DockCatApplication: NSObject, NSApplicationDelegate {
             NSWorkspace.shared.open(self.assetLoader.customPacksRoot())
         }
         settingsWindowController.onRestoreData = { [weak self] in
-            self?.beginUserDataRestore()
+            self?.outingCoordinator.beginUserDataRestore()
         }
         settingsWindowController.onRedeemGiftCode = { [weak self] language in
-            self?.beginGiftCodeRedemption(language: language)
+            self?.outingCoordinator.beginGiftCodeRedemption(language: language)
         }
         settingsWindowController.onLoadAssetPack = { [weak self] selectedID in
             guard let self else {
@@ -335,289 +426,7 @@ final class DockCatApplication: NSObject, NSApplicationDelegate {
         }
     }
 
-    private func beginUserDataRestore() {
-        guard confirmUserDataRestore() else { return }
-
-        let panel = NSOpenPanel()
-        panel.title = strings.restoreDataChooseFileTitle
-        panel.canChooseFiles = true
-        panel.canChooseDirectories = false
-        panel.allowsMultipleSelection = false
-        panel.allowedContentTypes = [.json]
-        panel.directoryURL = userDataBackupStore.backupDirectoryURL
-
-        let response = panel.runModal()
-        guard response == .OK, let url = panel.url else { return }
-
-        do {
-            let result = try userDataBackupStore.restoreData(from: url, outingCatalog: outingCatalog)
-            applyUserDataRestore(result)
-            showUserDataRestoreSuccess(skippedCollectableNames: result.skippedCollectableNames)
-        } catch {
-            DockCatLog.app.error("Failed to restore user data backup: \(error.localizedDescription)")
-            showAlert(title: strings.restoreDataFailureTitle, message: strings.restoreDataInvalidFileMessage)
-        }
-    }
-
-    private func confirmUserDataRestore() -> Bool {
-        let alert = NSAlert()
-        alert.alertStyle = .warning
-        alert.messageText = strings.restoreDataConfirmTitle
-        alert.informativeText = strings.restoreDataConfirmMessage
-        alert.addButton(withTitle: strings.settingsRestoreData)
-        alert.addButton(withTitle: strings.alertCancel)
-        return alert.runModal() == .alertFirstButtonReturn
-    }
-
-    private func applyUserDataRestore(_ result: UserDataRestoreResult) {
-        collectableInventory = result.collectableInventory
-        collectableInventoryStore.save(result.collectableInventory)
-        usageStatisticsStore.save(result.usageStatistics)
-        usageSessionTracker.replaceStatistics(result.usageStatistics)
-        settingsWindowController.update(usageStatistics: usageSessionTracker.snapshot)
-        settingsWindowController.update(collectableInventory: collectableInventory)
-        saveUserDataBackup()
-    }
-
-    private func showUserDataRestoreSuccess(skippedCollectableNames: [String]) {
-        var message = strings.restoreDataSuccessMessage
-        if !skippedCollectableNames.isEmpty {
-            message += "\n\n\(strings.restoreDataSkippedCollectablesHeader)\n"
-            message += skippedCollectableNames.map { "• \($0)" }.joined(separator: "\n")
-        }
-        showAlert(title: strings.restoreDataSuccessTitle, message: message)
-    }
-
-    private func beginGiftCodeRedemption(language: AppLanguage) {
-        showGiftCodeInputWindow(language: language)
-    }
-
-    private func redeemGiftCode(_ code: String, language: AppLanguage) {
-        let codeStrings = AppStrings(language: language)
-        guard let collectableID = giftCodeRedeemer.collectableID(for: code, in: outingCatalog),
-              let collectable = outingCatalog.collectables.first(where: { $0.id == collectableID })
-        else {
-            showAlert(title: codeStrings.giftCodeInvalidTitle, message: "", okTitle: codeStrings.assetPackAlertOK)
-            return
-        }
-
-        _ = collectableInventory.recordCollectable(collectable.id)
-        collectableInventoryStore.save(collectableInventory)
-        settingsWindowController.update(collectableInventory: collectableInventory)
-        saveUserDataBackup()
-        showGiftCodeSuccess(collectable, language: language)
-    }
-
-    private func showGiftCodeInputWindow(language: AppLanguage) {
-        giftCodeInputWindow?.close()
-        giftCodeInputWindow = nil
-        giftCodeCallbackTargets.removeAll()
-        let codeStrings = AppStrings(language: language)
-
-        let window = NSWindow(
-            contentRect: NSRect(x: 0, y: 0, width: 292, height: 150),
-            styleMask: [.titled],
-            backing: .buffered,
-            defer: false
-        )
-        window.title = codeStrings.settingsRedeemGiftCode
-        window.isReleasedWhenClosed = false
-        window.level = NSWindow.Level(rawValue: NSWindow.Level.floating.rawValue + 2)
-        window.collectionBehavior = [.canJoinAllSpaces]
-        window.center()
-
-        let contentView = NSView()
-        window.contentView = contentView
-
-        let titleLabel = NSTextField(labelWithString: codeStrings.giftCodeInputTitle)
-        titleLabel.font = .systemFont(ofSize: NSFont.systemFontSize, weight: .semibold)
-        titleLabel.alignment = .center
-
-        let subtitleLabel = NSTextField(labelWithString: codeStrings.giftCodeInputSubtitle)
-        subtitleLabel.font = .systemFont(ofSize: NSFont.smallSystemFontSize, weight: .regular)
-        subtitleLabel.textColor = .secondaryLabelColor
-        subtitleLabel.alignment = .center
-
-        let codeField = NSTextField(string: "")
-        codeField.isEditable = true
-        codeField.isSelectable = true
-        codeField.usesSingleLineMode = true
-
-        let cancelButton = NSButton(title: codeStrings.alertCancel, target: nil, action: nil)
-        cancelButton.bezelStyle = .rounded
-        cancelButton.keyEquivalent = "\u{1b}"
-
-        let submitButton = NSButton(title: codeStrings.giftCodeSubmit, target: nil, action: nil)
-        submitButton.bezelStyle = .rounded
-        submitButton.keyEquivalent = "\r"
-
-        let buttonRow = NSStackView(views: [cancelButton, submitButton])
-        buttonRow.orientation = .horizontal
-        buttonRow.alignment = .centerY
-        buttonRow.distribution = .fillEqually
-        buttonRow.spacing = 10
-
-        for view in [titleLabel, subtitleLabel, codeField, buttonRow] {
-            view.translatesAutoresizingMaskIntoConstraints = false
-            contentView.addSubview(view)
-        }
-
-        NSLayoutConstraint.activate([
-            titleLabel.topAnchor.constraint(equalTo: contentView.topAnchor, constant: 14),
-            titleLabel.leadingAnchor.constraint(equalTo: contentView.leadingAnchor, constant: 20),
-            titleLabel.trailingAnchor.constraint(equalTo: contentView.trailingAnchor, constant: -20),
-            subtitleLabel.topAnchor.constraint(equalTo: titleLabel.bottomAnchor, constant: 4),
-            subtitleLabel.leadingAnchor.constraint(equalTo: contentView.leadingAnchor, constant: 20),
-            subtitleLabel.trailingAnchor.constraint(equalTo: contentView.trailingAnchor, constant: -20),
-            codeField.topAnchor.constraint(equalTo: subtitleLabel.bottomAnchor, constant: 10),
-            codeField.centerXAnchor.constraint(equalTo: contentView.centerXAnchor),
-            codeField.widthAnchor.constraint(equalToConstant: 176),
-            buttonRow.topAnchor.constraint(equalTo: codeField.bottomAnchor, constant: 14),
-            buttonRow.centerXAnchor.constraint(equalTo: contentView.centerXAnchor),
-            buttonRow.widthAnchor.constraint(equalToConstant: 184),
-            buttonRow.heightAnchor.constraint(equalToConstant: 28)
-        ])
-
-        let cancelTarget = CallbackTarget {
-            window.close()
-            self.giftCodeInputWindow = nil
-            self.giftCodeCallbackTargets.removeAll()
-        }
-        let submitTarget = CallbackTarget {
-            let code = codeField.stringValue
-            window.close()
-            self.giftCodeInputWindow = nil
-            self.giftCodeCallbackTargets.removeAll()
-            self.redeemGiftCode(code, language: language)
-        }
-        giftCodeCallbackTargets = [cancelTarget, submitTarget]
-        cancelButton.target = cancelTarget
-        cancelButton.action = #selector(CallbackTarget.invoke)
-        submitButton.target = submitTarget
-        submitButton.action = #selector(CallbackTarget.invoke)
-
-        giftCodeInputWindow = window
-        window.makeKeyAndOrderFront(nil)
-        window.makeFirstResponder(codeField)
-        NSApp.activate(ignoringOtherApps: true)
-        window.orderFrontRegardless()
-    }
-
-    private func showGiftCodeSuccess(_ collectable: OutingCollectable, language: AppLanguage) {
-        giftCodeSuccessWindow?.close()
-        let codeStrings = AppStrings(language: language)
-        let window = NSWindow(
-            contentRect: NSRect(x: 0, y: 0, width: 240, height: 204),
-            styleMask: [.titled],
-            backing: .buffered,
-            defer: false
-        )
-        window.title = codeStrings.settingsRedeemGiftCode
-        window.isReleasedWhenClosed = false
-        window.level = NSWindow.Level(rawValue: NSWindow.Level.floating.rawValue + 2)
-        window.collectionBehavior = [.canJoinAllSpaces]
-        window.center()
-
-        let contentView = NSView()
-        window.contentView = contentView
-
-        let titleLabel = NSTextField(labelWithString: codeStrings.giftCodeSuccessTitle)
-        titleLabel.font = .systemFont(ofSize: NSFont.systemFontSize, weight: .semibold)
-        titleLabel.alignment = .center
-
-        let imageView = NSImageView()
-        imageView.image = collectableImage(collectable)
-        imageView.imageScaling = .scaleProportionallyUpOrDown
-
-        let nameLabel = NSTextField(labelWithString: codeStrings.collectableName(collectable))
-        nameLabel.alignment = .center
-        nameLabel.font = .systemFont(ofSize: NSFont.systemFontSize)
-        nameLabel.lineBreakMode = .byTruncatingTail
-        nameLabel.maximumNumberOfLines = 1
-
-        let okButton = NSButton(title: codeStrings.giftCodeDone, target: nil, action: nil)
-        okButton.bezelStyle = .rounded
-        okButton.keyEquivalent = "\r"
-
-        for view in [titleLabel, imageView, nameLabel, okButton] {
-            view.translatesAutoresizingMaskIntoConstraints = false
-            contentView.addSubview(view)
-        }
-
-        NSLayoutConstraint.activate([
-            titleLabel.topAnchor.constraint(equalTo: contentView.topAnchor, constant: 16),
-            titleLabel.leadingAnchor.constraint(equalTo: contentView.leadingAnchor, constant: 18),
-            titleLabel.trailingAnchor.constraint(equalTo: contentView.trailingAnchor, constant: -18),
-            imageView.topAnchor.constraint(equalTo: titleLabel.bottomAnchor, constant: 10),
-            imageView.centerXAnchor.constraint(equalTo: contentView.centerXAnchor),
-            imageView.widthAnchor.constraint(equalToConstant: 80),
-            imageView.heightAnchor.constraint(equalToConstant: 80),
-            nameLabel.topAnchor.constraint(equalTo: imageView.bottomAnchor, constant: 4),
-            nameLabel.leadingAnchor.constraint(equalTo: contentView.leadingAnchor, constant: 18),
-            nameLabel.trailingAnchor.constraint(equalTo: contentView.trailingAnchor, constant: -18),
-            okButton.topAnchor.constraint(equalTo: nameLabel.bottomAnchor, constant: 16),
-            okButton.centerXAnchor.constraint(equalTo: contentView.centerXAnchor),
-            okButton.widthAnchor.constraint(equalToConstant: 96)
-        ])
-
-        let okTarget = CallbackTarget {
-            window.close()
-            self.giftCodeSuccessWindow = nil
-            self.giftCodeCallbackTargets.removeAll()
-        }
-        giftCodeCallbackTargets.append(okTarget)
-        okButton.target = okTarget
-        okButton.action = #selector(CallbackTarget.invoke)
-
-        giftCodeSuccessWindow = window
-        window.makeKeyAndOrderFront(nil)
-        NSApp.activate(ignoringOtherApps: true)
-        window.orderFrontRegardless()
-    }
-
-    private func showAlert(title: String, message: String, okTitle: String? = nil) {
-        let alert = NSAlert()
-        alert.alertStyle = .informational
-        alert.messageText = title
-        if !message.isEmpty {
-            alert.informativeText = message
-        }
-        alert.addButton(withTitle: okTitle ?? strings.assetPackAlertOK)
-        alert.runModal()
-    }
-
-    private func configureApplicationMenu() {
-        let mainMenu = NSMenu()
-        let appMenuItem = NSMenuItem()
-        let appMenu = NSMenu(title: "DockCat")
-        appMenu.addItem(menuItem(strings.menuPet, #selector(petFromMenu)))
-        appMenu.addItem(menuItem(strings.menuGoOut, #selector(startOutingFromMenu)))
-        appMenu.addItem(menuItem(strings.menuSettings, #selector(openSettingsFromMenu), keyEquivalent: ","))
-        appMenu.addItem(NSMenuItem.separator())
-        appMenu.addItem(menuItem(strings.menuSleep, #selector(quitFromMenu), keyEquivalent: "q"))
-        appMenuItem.submenu = appMenu
-        mainMenu.addItem(appMenuItem)
-
-        let editMenuItem = NSMenuItem()
-        let editMenu = NSMenu(title: "Edit")
-        editMenu.addItem(NSMenuItem(title: "Undo", action: #selector(UndoManager.undo), keyEquivalent: "z"))
-        editMenu.addItem(NSMenuItem(title: "Redo", action: #selector(UndoManager.redo), keyEquivalent: "Z"))
-        editMenu.addItem(NSMenuItem.separator())
-        editMenu.addItem(NSMenuItem(title: "Cut", action: #selector(NSText.cut(_:)), keyEquivalent: "x"))
-        editMenu.addItem(NSMenuItem(title: "Copy", action: #selector(NSText.copy(_:)), keyEquivalent: "c"))
-        editMenu.addItem(NSMenuItem(title: "Paste", action: #selector(NSText.paste(_:)), keyEquivalent: "v"))
-        editMenu.addItem(NSMenuItem(title: "Select All", action: #selector(NSText.selectAll(_:)), keyEquivalent: "a"))
-        editMenuItem.submenu = editMenu
-        mainMenu.addItem(editMenuItem)
-
-        NSApplication.shared.mainMenu = mainMenu
-    }
-
-    private func menuItem(_ title: String, _ action: Selector, keyEquivalent: String = "") -> NSMenuItem {
-        let item = NSMenuItem(title: title, action: action, keyEquivalent: keyEquivalent)
-        item.target = self
-        return item
-    }
+    // MARK: - Sleep / Wake & Workspace Observers
 
     private func configureUsageSessionTracker() {
         usageSessionTracker = UsageSessionTracker(
@@ -635,28 +444,292 @@ final class DockCatApplication: NSObject, NSApplicationDelegate {
     }
 
     private func removeUsageSessionObservers() {
-        NSWorkspace.shared.notificationCenter.removeObserver(self, name: NSWorkspace.willSleepNotification, object: nil)
-        NSWorkspace.shared.notificationCenter.removeObserver(self, name: NSWorkspace.didWakeNotification, object: nil)
-        NSWorkspace.shared.notificationCenter.removeObserver(self, name: NSWorkspace.screensDidSleepNotification, object: nil)
-        NSWorkspace.shared.notificationCenter.removeObserver(self, name: NSWorkspace.screensDidWakeNotification, object: nil)
+        let center = NSWorkspace.shared.notificationCenter
+        center.removeObserver(self, name: NSWorkspace.willSleepNotification, object: nil)
+        center.removeObserver(self, name: NSWorkspace.didWakeNotification, object: nil)
+        center.removeObserver(self, name: NSWorkspace.screensDidSleepNotification, object: nil)
+        center.removeObserver(self, name: NSWorkspace.screensDidWakeNotification, object: nil)
     }
 
     @objc private func workspaceWillSleep() {
         usageSessionTracker.screenDidSleep()
+        pauseVisualsForSleep()
     }
 
     @objc private func workspaceDidWake() {
         usageSessionTracker.screenDidWake()
-        resolveActiveOutingAfterWake()
+        outingCoordinator.resolveActiveOutingAfterWake()
+        resumeVisualsAfterWake()
     }
 
     @objc private func screensDidSleep() {
         usageSessionTracker.screenDidSleep()
+        pauseVisualsForSleep()
     }
 
     @objc private func screensDidWake() {
         usageSessionTracker.screenDidWake()
-        resolveActiveOutingAfterWake()
+        outingCoordinator.resolveActiveOutingAfterWake()
+        resumeVisualsAfterWake()
+    }
+
+    private func pauseVisualsForSleep() {
+        behaviorDirector.pause()
+        motionController.stopAll()
+        catWindow.setMotionMode(.none)
+        renderer.clearVolatileCaches()
+        catWindow.clearImageCache()
+    }
+
+    private func resumeVisualsAfterWake() {
+        let state = stateMachine.state
+        guard !state.isOuting, state != .dragged, companionCoordinator.transientBubbleKind == nil else { return }
+        applyState(state)
+        behaviorDirector.resume()
+    }
+
+    private func configureDockObserver() {
+        dockObserver.onChange = { [weak self] in
+            guard let self else { return }
+            self.activitySpace = self.currentActivitySpace()
+            let clamped = self.clampedCatPoint(self.stateMachine.position)
+            self.stateMachine.updateVisiblePosition(clamped)
+            self.catWindow.setAnchor(clamped)
+            self.catWindow.refreshVisibilityAfterWorkspaceChange()
+        }
+        dockObserver.start()
+    }
+
+    // MARK: - State Application
+
+    private func applyState(_ state: CatState) {
+        motionController.stopAll()
+        switch state {
+        case .transitioning:
+            catWindow.hideBubble()
+            iconController.showEmptyIcon()
+            let activeEdge = motionController.activeSurfaceEdge()
+            motionController.playTransitionPose(surfaceEdge: activeEdge)
+            let point: CGPoint
+            if shouldUseStartPositionForNextTransition {
+                motionController.setPerimeterEdge(.bottom)
+                point = startPositionAnchor()
+                shouldUseStartPositionForNextTransition = false
+            } else {
+                point = motionController.anchorPointForCurrentEdge(stateMachine.position)
+            }
+            stateMachine.updateVisiblePosition(point)
+            catWindow.show(at: point)
+
+        case .walking:
+            catWindow.hideBubble()
+            iconController.showEmptyIcon()
+            motionController.startWalk()
+
+        case .resting:
+            catWindow.hideBubble()
+            iconController.showEmptyIcon()
+            motionController.setPerimeterEdge(.bottom)
+            motionController.playRestingPose(surfaceEdge: .bottom)
+            placeAtSleepCorner()
+
+        case .dragged:
+            catWindow.hideBubble()
+            motionController.playHeldPose()
+
+        case .dialogue(let type):
+            motionController.playIdlePose()
+            let point = clampedCatPoint(stateMachine.position)
+            stateMachine.updateVisiblePosition(point)
+            catWindow.show(at: point)
+            showLegacyReminder(type)
+
+        case .outing(let phase):
+            iconController.showEmptyIcon()
+            outingCoordinator.applyOutingPhase(phase)
+        }
+
+        if state.isLongDuration || state == .transitioning {
+            companionCoordinator.applyCompanionPoseIfNeeded()
+        }
+        syncBehaviorDirectorGate()
+    }
+
+    private func showLegacyReminder(_ type: ReminderType) {
+        catWindow.showBubble(
+            message: type.message(settings: settings),
+            primaryTitle: strings.done,
+            secondaryTitle: strings.snoozeFiveMinutes,
+            onPrimary: { [weak self] in
+                guard let self else { return }
+                self.usageSessionTracker.recordCompletedReminder(type)
+                self.saveUserDataBackup()
+                self.catWindow.hideBubble()
+                self.stateMachine.finishReminder()
+            },
+            onSecondary: { [weak self] in
+                guard let self else { return }
+                self.catWindow.hideBubble()
+                self.stateMachine.finishReminder()
+            }
+        )
+    }
+
+    // MARK: - Behavior Director & Interactions
+
+    private func configureBehaviorDirector() {
+        behaviorDirector.onTriggerAction = { [weak self] action, duration in
+            guard let self else { return }
+            let whisper = self.nextActionShouldWhisper
+            self.nextActionShouldWhisper = false
+            self.executeSpontaneousAction(action, duration: duration, showWhisper: whisper)
+        }
+        behaviorDirector.onFinishAction = { [weak self] in
+            guard let self else { return }
+            let state = self.stateMachine.state
+            guard state == .walking || state == .resting,
+                  !self.companionCoordinator.isBusyWithCompanionFocus else {
+                self.syncBehaviorDirectorGate()
+                return
+            }
+            self.applyState(state)
+        }
+        behaviorDirector.start()
+        syncBehaviorDirectorGate()
+    }
+
+    private func syncBehaviorDirectorGate() {
+        let state = stateMachine.state
+        let allow = (state == .walking || state == .resting)
+            && !companionCoordinator.isBusyWithCompanionFocus
+            && !typingQuietMonitor.isTypingActive
+        behaviorDirector.setInterruptible(allow)
+    }
+
+    private func executeSpontaneousAction(_ action: SpontaneousAction, duration: TimeInterval, showWhisper: Bool) {
+        let state = stateMachine.state
+        guard !state.isOuting, state != .dragged else { return }
+        let result = motionController.playSpontaneousAction(action)
+        if action == .curledSleep || action == .bellySunbath {
+            motionController.setPerimeterEdge(.bottom)
+            placeAtSleepCorner()
+        }
+        if showWhisper, result.activeEdge == .bottom, let line = QiaobaActionWhispers.randomLine(for: result.whisperKey) {
+            companionCoordinator.showActionWhisper(line, duration: duration)
+        }
+    }
+
+    private func configureTypingQuietMonitor() {
+        companionCoordinator.isQuietForTyping = { [weak self] in
+            self?.typingQuietMonitor.isTypingActive ?? false
+        }
+        typingQuietMonitor.onTypingActiveChanged = { [weak self] active in
+            guard let self else { return }
+            if active, companionCoordinator.transientBubbleKind == nil {
+                catWindow.hideBubble()
+            }
+            syncBehaviorDirectorGate()
+        }
+        typingQuietMonitor.start()
+    }
+
+    private func placeAtSleepCorner() {
+        let space = activitySpace
+        let frameSize = catWindow.catFrameSize
+        let range = space.perimeterTravelRange(on: .bottom, catFrameSize: frameSize)
+        let leftX = range.lowerBound
+        let rightX = range.upperBound
+        let currentX = stateMachine.position.x
+
+        let chosenX: CGFloat
+        if abs(currentX - leftX) < 24 {
+            chosenX = leftX
+            lastSleepCornerIsLeft = true
+        } else if abs(currentX - rightX) < 24 {
+            chosenX = rightX
+            lastSleepCornerIsLeft = false
+        } else {
+            let useLeft = lastSleepCornerIsLeft.map { !$0 } ?? Bool.random()
+            lastSleepCornerIsLeft = useLeft
+            chosenX = useLeft ? leftX : rightX
+        }
+
+        let point = space.perimeterPoint(on: .bottom, coord: chosenX, catFrameSize: frameSize)
+        stateMachine.updateVisiblePosition(point)
+        catWindow.setAnchor(point)
+        catWindow.show(at: point)
+    }
+
+    private func toggleScreenEdgesMode() {
+        setScreenEdgesEnabled(settings.catActivityScope != .screenEdges)
+    }
+
+    private func setScreenEdgesEnabled(_ enabled: Bool) {
+        let targetScope: CatActivityScope = enabled ? .screenEdges : .dockEdge
+        guard settings.catActivityScope != targetScope else { return }
+        settings.catActivityScope = targetScope
+        if enabled {
+            let snapped = activitySpace.nearestPerimeterEdge(for: stateMachine.position, catFrameSize: catWindow.catFrameSize)
+            motionController.setPerimeterEdge(snapped.edge)
+            stateMachine.updateVisiblePosition(snapped.point)
+            catWindow.setAnchor(snapped.point)
+            catWindow.emitReactionSymbol("🐾", color: .systemOrange)
+        } else {
+            motionController.setPerimeterEdge(.bottom)
+            let point = clampedCatPoint(stateMachine.position)
+            stateMachine.updateVisiblePosition(point)
+            catWindow.setAnchor(point)
+        }
+        settingsStore.save(settings)
+        saveUserDataBackup()
+        if case .walking = stateMachine.state { applyState(.walking) }
+        else if case .resting = stateMachine.state { applyState(.resting) }
+    }
+
+    private func adjustCatScale(delta: Int?, explicitPercent: Int?) -> Int {
+        let base = explicitPercent ?? (Int(round(settings.catScalePercent)) + (delta ?? 0))
+        let clamped = max(10, min(50, base))
+        settings.catScalePercent = Double(clamped)
+        settingsStore.save(settings)
+        renderer.updateDecodeBudget(scalePercent: settings.catScalePercent, backingScale: catWindow.panel.backingScaleFactor)
+        catWindow.setImageScale(percent: settings.catScalePercent)
+        let point = clampedCatPoint(stateMachine.position)
+        updateCurrentPositionPreservingState(point)
+        saveUserDataBackup()
+        return clamped
+    }
+
+    private func playRandomAction() {
+        let state = stateMachine.state
+        guard !state.isOuting, state != .dragged, !companionCoordinator.isBusyWithCompanionFocus else { return }
+        companionCoordinator.hideQuickHub()
+        nextActionShouldWhisper = true
+        behaviorDirector.triggerManualAction(behaviorDirector.randomPlayAction(), duration: 4.4)
+    }
+
+    private func petCat() {
+        let state = stateMachine.state
+        guard !state.isOuting, state != .dragged else { return }
+        companionCoordinator.hideQuickHub()
+        catWindow.emitReactionSymbol("♡", color: .systemPink)
+        guard !companionCoordinator.isBusyWithCompanionFocus else {
+            catWindow.playHappyHop()
+            return
+        }
+        nextActionShouldWhisper = true
+        behaviorDirector.triggerManualAction(behaviorDirector.randomPetReaction(), duration: 4.2)
+    }
+
+    private func beginOutingFlow() {
+        companionCoordinator.dismissTransientBubbleForUserAction()
+        stateMachine.beginOutingPrompt()
+    }
+
+    private func bringCatToFront() {
+        guard !stateMachine.state.isOuting else { return }
+        companionCoordinator.hideQuickHub()
+        catWindow.show(at: clampedCatPoint(stateMachine.position))
+        NSApp.activate(ignoringOtherApps: true)
     }
 
     private func showSettings() {
@@ -671,31 +744,33 @@ final class DockCatApplication: NSObject, NSApplicationDelegate {
         }
     }
 
+    private func scheduleStartupStretch() {
+        startupTimer?.invalidate()
+        startupTimer = Timer.scheduledTimer(withTimeInterval: 1.0, repeats: false) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                self.shouldUseStartPositionForNextTransition = true
+                self.stateMachine.start()
+            }
+        }
+    }
+
+    // MARK: - Helpers & Geometry
+
+    private func saveUserDataBackup() {
+        userDataBackupStore.save(
+            settings: settings,
+            usageStatistics: usageSessionTracker.snapshot,
+            collectableInventory: collectableInventory
+        )
+    }
+
     private func statusSnapshot() -> CatStatusSnapshot {
         CatStatusSnapshot(
             state: stateMachine.state,
             stateEndDate: stateEndDate,
             outingEndDate: settings.activeOutingEndDate
         )
-    }
-
-    private func configureDockObserver() {
-        dockObserver.onChange = { [weak self] in
-            guard let self else { return }
-            self.activitySpace = self.currentActivitySpace()
-            let clamped = self.clampedCatPoint(self.stateMachine.position)
-            let walkRange = self.activitySpace.walkRangeForContent(
-                width: self.catWindow.catFrameSize.width,
-                scope: self.settings.catActivityScope
-            )
-            RuntimeDiagnostics.record(
-                "workspace changed state=\(self.stateMachine.state.description) position=\(self.stateMachine.position) clamped=\(clamped) walkRange=\(walkRange) speed=\(self.settings.walkBaseSpeed)"
-            )
-            self.stateMachine.updateVisiblePosition(clamped)
-            self.catWindow.setAnchor(clamped)
-            self.catWindow.refreshVisibilityAfterWorkspaceChange()
-        }
-        dockObserver.start()
     }
 
     private func currentActivitySpace() -> ActivitySpace {
@@ -705,540 +780,18 @@ final class DockCatApplication: NSObject, NSApplicationDelegate {
         )
     }
 
-    private func applyState(_ state: CatState) {
-        stopWalk()
-        switch state {
-        case .transitioning:
-            catWindow.hideBubble()
-            iconController.showEmptyIcon()
-            let pose = renderer.randomPose(for: .transition, fallback: .dialogue)
-            catWindow.setImage(pose.image, mirrored: pose.mirrored)
-            let point: CGPoint
-            if shouldUseStartPositionForNextTransition {
-                point = startPositionAnchor()
-                shouldUseStartPositionForNextTransition = false
-            } else {
-                point = clampedCatPoint(stateMachine.position)
-            }
-            stateMachine.updateVisiblePosition(point)
-            catWindow.show(at: point)
-        case .walking:
-            catWindow.hideBubble()
-            iconController.showEmptyIcon()
-            startWalk()
-        case .resting:
-            catWindow.hideBubble()
-            iconController.showEmptyIcon()
-            let pose = renderer.randomPose(for: .resting, fallback: .dialogue)
-            RuntimeDiagnostics.record("resting imageLoaded=\(pose.image != nil) mirrored=\(pose.mirrored) position=\(stateMachine.position)")
-            catWindow.setImage(pose.image, mirrored: pose.mirrored)
-            let point = clampedCatPoint(stateMachine.position)
-            stateMachine.updateLongDurationPosition(point)
-            catWindow.show(at: point)
-        case .dragged:
-            catWindow.hideBubble()
-            let pose = renderer.randomPose(for: .held, fallback: .dialogue)
-            catWindow.setImage(pose.image, mirrored: pose.mirrored)
-        case .dialogue(let type):
-            let pose = renderer.randomPose(for: .dialogue)
-            catWindow.setImage(pose.image, mirrored: pose.mirrored)
-            let point = clampedCatPoint(stateMachine.position)
-            stateMachine.updateVisiblePosition(point)
-            catWindow.show(at: point)
-            showReminder(type)
-        case .outing(let phase):
-            iconController.showEmptyIcon()
-            applyOutingPhase(phase)
-        }
-    }
-
-    private func showReminder(_ type: ReminderType) {
-        catWindow.showBubble(
-            message: type.message(settings: settings),
-            primaryTitle: strings.done,
-            secondaryTitle: strings.snoozeFiveMinutes,
-            onPrimary: { [weak self] in
-                guard let self else { return }
-                self.reminderScheduler.complete(type)
-                self.usageSessionTracker.recordCompletedReminder(type)
-                self.saveUserDataBackup()
-                self.catWindow.hideBubble()
-                self.stateMachine.finishReminder()
-            },
-            onSecondary: { [weak self] in
-                guard let self else { return }
-                self.reminderScheduler.snooze(type)
-                self.catWindow.hideBubble()
-                self.stateMachine.finishReminder()
-            }
-        )
-    }
-
-    private func applyOutingPhase(_ phase: OutingPhase) {
-        switch phase {
-        case .asking:
-            let pose = renderer.randomPose(for: .dialogue)
-            catWindow.setImage(pose.image, mirrored: pose.mirrored)
-            catWindow.show(at: clampedCatPoint(stateMachine.position))
-            askOutingDuration()
-        case .confirmingDeparture:
-            catWindow.show(at: clampedCatPoint(stateMachine.position))
-            showOutingDepartureResponse()
-        case .leaving:
-            startOutingWalkOut()
-        case .away:
-            catWindow.hide()
-        case .returning:
-            startOutingWalkIn()
-        case .returned:
-            let pose = renderer.randomPose(for: .dialogue)
-            catWindow.setImage(pose.image, mirrored: pose.mirrored)
-            showOutingReturnBubble()
-        }
-    }
-
-    private func askOutingDuration() {
-        catWindow.showInputBubble(
-            message: strings.askOutingDuration(catName: settings.catName),
-            value: "\(Int(settings.defaultOutingDuration / 60))",
-            primaryTitle: strings.outingPrimary,
-            secondaryTitle: strings.cancel,
-            minuteUnit: strings.minuteUnit,
-            onPrimary: { [weak self] value in
-                self?.confirmOuting(minutesText: value)
-            },
-            onSecondary: { [weak self] in
-                guard let self else { return }
-                self.catWindow.hideBubble()
-                self.stateMachine.enterRandomLongDurationState()
-            }
-        )
-    }
-
-    private func confirmOuting(minutesText: String) {
-        let minutes = max(1, Int(minutesText) ?? Int(settings.defaultOutingDuration / 60))
-        pendingOutingDuration = TimeInterval(minutes * 60)
-        stateMachine.confirmOuting()
-    }
-
-    private func showOutingDepartureResponse() {
-        catWindow.showBubble(
-            message: strings.outingDeparture(settings: settings),
-            primaryTitle: strings.ok,
-            onPrimary: { [weak self] in
-                self?.startConfirmedOuting()
-            }
-        )
-    }
-
-    private func startConfirmedOuting() {
-        guard let duration = pendingOutingDuration else { return }
-        catWindow.hideBubble()
-        settings.activeOutingEndDate = Date().addingTimeInterval(duration)
-        settings.activeOutingDuration = duration
-        settingsStore.save(settings)
-        suspendRemindersForOuting()
-        scheduleOutingReturn(after: duration, plannedDuration: duration)
-        pendingOutingDuration = nil
-        stateMachine.departOuting()
-    }
-
-    private func returnFromOuting(drawReward: Bool = false, forceEvent: Bool = false, plannedDuration: TimeInterval? = nil) {
-        outingTimer?.invalidate()
-        if forceEvent {
-            prepareOutingReturnEvent()
-        } else if drawReward {
-            prepareOutingReturnReward(plannedDuration: plannedDuration ?? settings.activeOutingDuration ?? settings.defaultOutingDuration)
-        } else {
-            pendingOutingReturnReward = nil
-        }
-        settings.activeOutingEndDate = nil
-        settings.activeOutingDuration = nil
-        settingsStore.save(settings)
-        stateMachine.returnFromOuting()
-    }
-
-    private func scheduleOutingReturn(after interval: TimeInterval, plannedDuration: TimeInterval) {
-        outingTimer?.invalidate()
-        outingTimer = Timer.scheduledTimer(withTimeInterval: max(0.1, interval), repeats: false) { [weak self] _ in
-            Task { @MainActor in
-                self?.returnFromOuting(drawReward: true, plannedDuration: plannedDuration)
-            }
-        }
-    }
-
-    private func prepareOutingReturnReward(plannedDuration: TimeInterval) {
-        let generator = OutingRewardGenerator(catalog: outingCatalog)
-        guard let reward = generator.reward(forOutingDuration: plannedDuration) else {
-            pendingOutingReturnReward = nil
-            return
-        }
-
-        recordOutingReward(reward)
-    }
-
-    private func prepareOutingReturnEvent() {
-        let generator = OutingRewardGenerator(catalog: outingCatalog)
-        guard let reward = generator.eventReward() else {
-            pendingOutingReturnReward = nil
-            return
-        }
-
-        recordOutingReward(reward)
-    }
-
-    private func recordOutingReward(_ reward: OutingReward) {
-        pendingOutingReturnReward = reward
-        switch reward {
-        case .event:
-            if collectableInventory.recentNewCollectableID != nil {
-                collectableInventory.clearRecentNewMarker()
-                collectableInventoryStore.save(collectableInventory)
-            }
-            usageSessionTracker.recordOutingEvent()
-        case .collectable(let collectable):
-            _ = collectableInventory.recordCollectable(collectable.id)
-            collectableInventoryStore.save(collectableInventory)
-            usageSessionTracker.recordOutingCollectable()
-        }
-    }
-
-    private func showOutingReturnBubble() {
-        switch pendingOutingReturnReward {
-        case .event(let event):
-            catWindow.showBubble(
-                message: strings.outingReturnEvent(salutation: settings.userSalutation, event: event),
-                primaryTitle: strings.welcomeBack,
-                onPrimary: { [weak self] in
-                    self?.finishOutingReturn()
-                }
-            )
-        case .collectable(let collectable):
-            catWindow.showImageBubble(
-                message: strings.outingReturnCollectable(salutation: settings.userSalutation),
-                image: collectableImage(collectable),
-                imageTitle: strings.collectableName(collectable),
-                primaryTitle: strings.receiveGift,
-                onPrimary: { [weak self] in
-                    self?.finishOutingReturn()
-                }
-            )
-        case nil:
-            catWindow.showBubble(
-                message: strings.outingReturnPlain(salutation: settings.userSalutation),
-                primaryTitle: strings.welcomeBack,
-                onPrimary: { [weak self] in
-                    self?.finishOutingReturn()
-                }
-            )
-        }
-    }
-
-    private func finishOutingReturn() {
-        pendingOutingReturnReward = nil
-        catWindow.hideBubble()
-        stateMachine.welcomeBack()
-        restartRemindersAfterOuting()
-        saveUserDataBackup()
-    }
-
-    private func collectableImage(_ collectable: OutingCollectable) -> NSImage? {
-        NSImage(contentsOf: outingCatalog.imageURL(for: collectable))
-    }
-
-    private func startReminderPolling() {
-        guard reminderTimer == nil else { return }
-        reminderTimer = Timer.scheduledTimer(withTimeInterval: 10, repeats: true) { [weak self] _ in
-            Task { @MainActor in
-                guard let self else { return }
-                if let reminder = self.reminderScheduler.dueReminder(whenCatInLongDurationState: self.stateMachine.state.isLongDuration) {
-                    _ = self.stateMachine.requestReminder(reminder)
-                }
-            }
-        }
-    }
-
-    private func stopReminderPolling() {
-        reminderTimer?.invalidate()
-        reminderTimer = nil
-    }
-
-    private func suspendRemindersForOuting() {
-        reminderScheduler.clear()
-        stopReminderPolling()
-    }
-
-    private func restartRemindersAfterOuting() {
-        reminderScheduler.restartTimersFromNow()
-        if reminderScheduler.settings.remindersEnabled {
-            startReminderPolling()
-        }
-    }
-
-    private func scheduleStartupStretch() {
-        startupTimer?.invalidate()
-        startupTimer = Timer.scheduledTimer(withTimeInterval: 1.0, repeats: false) { [weak self] _ in
-            Task { @MainActor in
-                guard let self else { return }
-                self.shouldUseStartPositionForNextTransition = true
-                self.stateMachine.start()
-            }
-        }
-    }
-
-    private func restoreActiveOutingIfNeeded() -> Bool {
-        guard settings.activeOutingEndDate != nil else {
-            return false
-        }
-
-        suspendRemindersForOuting()
-        stateMachine.restoreOutingAway()
-
-        switch outingWakeResolver.resolution(
-            endDate: settings.activeOutingEndDate,
-            plannedDuration: settings.activeOutingDuration,
-            defaultDuration: settings.defaultOutingDuration
-        ) {
-        case .noActiveOuting:
-            return false
-        case .reschedule(let remaining, let plannedDuration):
-            scheduleOutingReturn(after: remaining, plannedDuration: plannedDuration)
-        case .returnNow(let plannedDuration):
-            returnFromOuting(drawReward: true, plannedDuration: plannedDuration)
-        }
-        return true
-    }
-
-    private func resolveActiveOutingAfterWake() {
-        switch stateMachine.state {
-        case .outing(.leaving), .outing(.away):
-            break
-        default:
-            return
-        }
-
-        switch outingWakeResolver.resolution(
-            endDate: settings.activeOutingEndDate,
-            plannedDuration: settings.activeOutingDuration,
-            defaultDuration: settings.defaultOutingDuration
-        ) {
-        case .noActiveOuting:
-            return
-        case .reschedule(let remaining, let plannedDuration):
-            scheduleOutingReturn(after: remaining, plannedDuration: plannedDuration)
-        case .returnNow(let plannedDuration):
-            returnFromOuting(drawReward: true, plannedDuration: plannedDuration)
-        }
-    }
-
-    private func startWalk() {
-        let animation = renderer.animationFrames(\.walk)
-        let sourceSize = stableWalkSourceSize()
-        walkDirection = Bool.random() ? 1 : -1
-        catWindow.setImage(animation.frames.first ?? renderer.firstImage(for: .dialogue), mirrored: walkDirection < 0, sourceSize: sourceSize)
-        let start = clampedCatPoint(stateMachine.position)
-        stateMachine.updateLongDurationPosition(start)
-        catWindow.show(at: start)
-        walkAnimator.start(animation: animation) { [weak self, animation] frameIndex in
-            Task { @MainActor in
-                guard let self else { return }
-                self.catWindow.setImage(animation.frames[frameIndex], mirrored: self.walkDirection < 0, sourceSize: sourceSize)
-            }
-        }
-        walkMovementTimer = Timer.scheduledTimer(withTimeInterval: 1.0 / 30.0, repeats: true) { [weak self] _ in
-            Task { @MainActor in
-                self?.advanceWalk()
-            }
-        }
-    }
-
-    private func advanceWalk() {
-        guard case .walking = stateMachine.state else { return }
-        let speed = CGFloat(settings.walkBaseSpeed)
-        let walkRange = activitySpace.walkRangeForContent(width: catWindow.catFrameSize.width, scope: settings.catActivityScope)
-        var nextX = stateMachine.position.x + walkDirection * speed / 30.0
-        if nextX <= walkRange.lowerBound {
-            nextX = walkRange.lowerBound
-            walkDirection = 1
-        } else if nextX >= walkRange.upperBound {
-            nextX = walkRange.upperBound
-            walkDirection = -1
-        }
-        let point = clampedCatPoint(CGPoint(x: nextX, y: stateMachine.position.y))
-        stateMachine.updateLongDurationPosition(point)
-        catWindow.setAnchor(point)
-        catWindow.setMirrored(walkDirection < 0)
-    }
-
-    private func startOutingWalkOut() {
-        let animation = renderer.animationFrames(\.walk)
-        let sourceSize = stableWalkSourceSize()
-        catWindow.setImage(animation.frames.first ?? renderer.firstImage(for: .dialogue), mirrored: false, sourceSize: sourceSize)
-        let start = clampedCatPoint(stateMachine.position)
-        stateMachine.updateOutingWalkPosition(start)
-        walkDirection = 1
-        catWindow.show(at: start)
-        walkAnimator.start(animation: animation) { [weak self, animation] frameIndex in
-            Task { @MainActor in
-                guard let self else { return }
-                self.catWindow.setImage(animation.frames[frameIndex], mirrored: false, sourceSize: sourceSize)
-            }
-        }
-        walkMovementTimer = Timer.scheduledTimer(withTimeInterval: 1.0 / 30.0, repeats: true) { [weak self] _ in
-            Task { @MainActor in
-                self?.advanceOutingWalkOut()
-            }
-        }
-    }
-
-    private func advanceOutingWalkOut() {
-        guard case .outing(.leaving) = stateMachine.state else { return }
-        let speed = outingWalkSpeed
-        let targetX = activitySpace.screenFrame.maxX + catWindow.catFrameSize.width
-        var nextX = stateMachine.position.x + speed / 30.0
-        if nextX >= targetX {
-            nextX = targetX
-            stopWalk()
-            catWindow.hide()
-            stateMachine.updateOutingWalkPosition(CGPoint(x: nextX, y: stateMachine.position.y))
-            stateMachine.markAway()
-            return
-        }
-        let point = CGPoint(x: nextX, y: stateMachine.position.y)
-        stateMachine.updateOutingWalkPosition(point)
-        catWindow.setAnchor(point)
-        catWindow.setMirrored(false)
-    }
-
-    private func startOutingWalkIn() {
-        let animation = renderer.animationFrames(\.walk)
-        let sourceSize = stableWalkSourceSize()
-        catWindow.setImage(animation.frames.first ?? renderer.firstImage(for: .dialogue), mirrored: true, sourceSize: sourceSize)
-        let start = CGPoint(
-            x: activitySpace.screenFrame.maxX + catWindow.catFrameSize.width,
-            y: activitySpace.baselineY
-        )
-        stateMachine.updateOutingWalkPosition(start)
-        walkDirection = -1
-        catWindow.show(at: start)
-        walkAnimator.start(animation: animation) { [weak self, animation] frameIndex in
-            Task { @MainActor in
-                guard let self else { return }
-                self.catWindow.setImage(animation.frames[frameIndex], mirrored: true, sourceSize: sourceSize)
-            }
-        }
-        walkMovementTimer = Timer.scheduledTimer(withTimeInterval: 1.0 / 30.0, repeats: true) { [weak self] _ in
-            Task { @MainActor in
-                self?.advanceOutingWalkIn()
-            }
-        }
-    }
-
-    private func advanceOutingWalkIn() {
-        guard case .outing(.returning) = stateMachine.state else { return }
-        let speed = outingWalkSpeed
-        let target = outingReturnTarget()
-        var nextX = stateMachine.position.x - speed / 30.0
-        if nextX <= target.x {
-            nextX = target.x
-            let point = CGPoint(x: nextX, y: activitySpace.baselineY)
-            stateMachine.updateOutingWalkPosition(point)
-            catWindow.setAnchor(point)
-            catWindow.setMirrored(true)
-            stopWalk()
-            stateMachine.finishReturnWalk()
-            return
-        }
-        let point = CGPoint(x: nextX, y: activitySpace.baselineY)
-        stateMachine.updateOutingWalkPosition(point)
-        catWindow.setAnchor(point)
-        catWindow.setMirrored(true)
-    }
-
-    private func stopWalk() {
-        walkAnimator.stop()
-        walkMovementTimer?.invalidate()
-        walkMovementTimer = nil
-    }
-
-    private var outingWalkSpeed: CGFloat {
-        CGFloat(settings.walkBaseSpeed) * 1.5
-    }
-
-    private func stableWalkSourceSize() -> CGSize {
-        let sourcePack = renderer.walkAnimationSourcePack() ?? assetPack!
-        let manifestSize = CGSize(width: sourcePack.manifest.canvasWidth, height: sourcePack.manifest.canvasHeight)
-        if manifestSize.width > 0, manifestSize.height > 0 {
-            return manifestSize
-        }
-        return renderer.animationFrames(\.walk).frames.reduce(CGSize.zero) { size, image in
-            CGSize(width: max(size.width, image.size.width), height: max(size.height, image.size.height))
-        }
-    }
-
-    private func outingReturnTarget() -> CGPoint {
-        startPositionAnchor()
+    private func currentCatScreenFrame() -> NSRect {
+        catWindow.panel.convertToScreen(catWindow.catView.frame)
     }
 
     private func startPositionAnchor() -> CGPoint {
-        anchorPoint(forCenterX: activitySpace.entrancePoint.x)
-    }
-
-    private func anchorPoint(forCenterX centerX: CGFloat) -> CGPoint {
-        return activitySpace.dockEdgeClampedPoint(CGPoint(
-            x: centerX - catWindow.catFrameSize.width / 2,
-            y: activitySpace.baselineY
-        ), contentWidth: catWindow.catFrameSize.width)
-    }
-
-    private func updateCurrentPositionPreservingState(_ point: CGPoint) {
-        switch stateMachine.state {
-        case .outing(.away):
-            return
-        case .outing(.leaving), .outing(.returning):
-            stateMachine.updateOutingWalkPosition(point)
-        default:
-            stateMachine.updateVisiblePosition(point)
-        }
-        catWindow.setAnchor(point)
-    }
-
-    private func showRecallConfirmation() {
-        guard case .outing(.away) = stateMachine.state else { return }
-        let pose = renderer.randomPose(for: .dialogue)
-        catWindow.setImage(pose.image, mirrored: pose.mirrored)
-        catWindow.show(at: outingReturnTarget())
-        catWindow.showBubble(
-            message: strings.recallConfirmation(catName: settings.catName),
-            primaryTitle: strings.confirm,
-            secondaryTitle: strings.cancel,
-            onPrimary: { [weak self] in
-                guard let self else { return }
-                self.catWindow.hideBubble()
-                self.returnFromOuting(forceEvent: true)
-            },
-            onSecondary: { [weak self] in
-                guard let self else { return }
-                self.catWindow.hideBubble()
-                self.catWindow.hide()
-            }
+        activitySpace.dockEdgeClampedPoint(
+            CGPoint(
+                x: activitySpace.entrancePoint.x - catWindow.catFrameSize.width / 2,
+                y: activitySpace.baselineY
+            ),
+            contentWidth: catWindow.catFrameSize.width
         )
-    }
-
-    private func petCat() {
-        switch stateMachine.state {
-        case .resting:
-            let pose = renderer.randomPose(for: .resting, fallback: .dialogue)
-            catWindow.setImage(pose.image, mirrored: pose.mirrored)
-            let point = clampedCatPoint(stateMachine.position)
-            stateMachine.updateLongDurationPosition(point)
-            catWindow.show(at: point)
-        case .walking:
-            walkDirection *= -1
-            catWindow.setMirrored(walkDirection < 0)
-        default:
-            return
-        }
     }
 
     private func clampedCatPoint(_ point: CGPoint) -> CGPoint {
@@ -1263,6 +816,18 @@ final class DockCatApplication: NSObject, NSApplicationDelegate {
         )
     }
 
+    private func updateCurrentPositionPreservingState(_ point: CGPoint) {
+        switch stateMachine.state {
+        case .outing(.away):
+            return
+        case .outing(.leaving), .outing(.returning):
+            stateMachine.updateOutingWalkPosition(point)
+        default:
+            stateMachine.updateVisiblePosition(point)
+        }
+        catWindow.setAnchor(point)
+    }
+
     private func updateStateMachineParameters() {
         stateMachine.updateParameters(
             walkingDurationRange: durationRange(
@@ -1281,6 +846,12 @@ final class DockCatApplication: NSObject, NSApplicationDelegate {
     private func reloadSelectedAssetPack() {
         assetPack = assetLoader.loadSelectedPack(selectedID: settings.selectedAssetPackID)
         renderer = PoseRenderer(pack: assetPack, fallbackPack: defaultAssetPack)
+        renderer.updateDecodeBudget(
+            scalePercent: settings.catScalePercent,
+            backingScale: catWindow.panel.backingScaleFactor
+        )
+        motionController?.updateAssetPack(assetPack, renderer: renderer)
+        renderer.predecodeAnimations(["walk", "idle"])
         RuntimeDiagnostics.record("reloaded assetPack id=\(assetPack.id) root=\(assetPack.rootURL.path)")
         iconController.updateIconSource(appIconStore.prepareActiveIconSource(selectedPack: assetPack))
         settingsWindowController.update(dialogueImage: renderer.randomPose(for: .dialogue).image)
@@ -1295,33 +866,5 @@ final class DockCatApplication: NSObject, NSApplicationDelegate {
         let upper = max(1, maximum)
         guard lower <= upper else { return fallback }
         return lower ... upper
-    }
-
-    @objc private func startOutingFromMenu() {
-        stateMachine.beginOutingPrompt()
-    }
-
-    @objc private func petFromMenu() {
-        petCat()
-    }
-
-    @objc private func openSettingsFromMenu() {
-        showSettings()
-    }
-
-    @objc private func quitFromMenu() {
-        NSApplication.shared.terminate(nil)
-    }
-}
-
-private final class CallbackTarget: NSObject {
-    private let callback: () -> Void
-
-    init(_ callback: @escaping () -> Void) {
-        self.callback = callback
-    }
-
-    @objc func invoke() {
-        callback()
     }
 }

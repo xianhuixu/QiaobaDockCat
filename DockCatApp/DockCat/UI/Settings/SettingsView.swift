@@ -251,6 +251,7 @@ struct SettingsView: View {
                 .frame(width: labelWidth, alignment: .trailing)
             Picker("", selection: $draft.catActivityScope) {
                 Text(strings.settingsCatActivityScopeDockEdge).tag(CatActivityScope.dockEdge)
+                Text(strings.settingsCatActivityScopeScreenEdges).tag(CatActivityScope.screenEdges)
                 Text(strings.settingsCatActivityScopeDesktop).tag(CatActivityScope.desktop)
             }
             .pickerStyle(.segmented)

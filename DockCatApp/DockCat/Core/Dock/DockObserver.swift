@@ -1,5 +1,6 @@
 import AppKit
 
+@MainActor
 final class DockObserver {
     var onChange: (() -> Void)?
     private var tokens: [NSObjectProtocol] = []
@@ -7,10 +8,14 @@ final class DockObserver {
     func start() {
         let center = NotificationCenter.default
         tokens.append(center.addObserver(forName: NSApplication.didChangeScreenParametersNotification, object: nil, queue: .main) { [weak self] _ in
-            self?.onChange?()
+            MainActor.assumeIsolated {
+                self?.onChange?()
+            }
         })
         tokens.append(NSWorkspace.shared.notificationCenter.addObserver(forName: NSWorkspace.activeSpaceDidChangeNotification, object: nil, queue: .main) { [weak self] _ in
-            self?.onChange?()
+            MainActor.assumeIsolated {
+                self?.onChange?()
+            }
         })
     }
 
@@ -22,4 +27,3 @@ final class DockObserver {
         tokens.removeAll()
     }
 }
-

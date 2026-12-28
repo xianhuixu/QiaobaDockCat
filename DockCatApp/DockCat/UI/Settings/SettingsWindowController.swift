@@ -95,6 +95,7 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
     }
 
     func windowWillClose(_ notification: Notification) {
+        window?.contentViewController = nil
         window = nil
     }
 

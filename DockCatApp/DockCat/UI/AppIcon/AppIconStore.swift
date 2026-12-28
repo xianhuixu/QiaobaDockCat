@@ -10,7 +10,7 @@ struct AppIconSource: Equatable {
 final class AppIconStore {
     typealias BundledIconSourceProvider = () -> AppIconSource?
 
-    private static let defaultPackID = "default-lizz"
+    private static let builtInDefaultPackIDs: Set<String> = ["default-qiaoba", "default-lizz"]
 
     private let fileManager: FileManager
     private let applicationSupportURL: URL
@@ -38,7 +38,7 @@ final class AppIconStore {
     }
 
     func prepareActiveIconSource(selectedPack: CatAssetPack) -> AppIconSource? {
-        if selectedPack.id == Self.defaultPackID {
+        if Self.builtInDefaultPackIDs.contains(selectedPack.id) {
             return bundledIconSourceProvider()
         }
         if let cachedCustomSource = cacheCustomIcons(from: selectedPack) {

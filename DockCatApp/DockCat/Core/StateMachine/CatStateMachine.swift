@@ -35,7 +35,7 @@ final class CatStateMachine {
             LongDurationState.allCases.randomElement() ?? .resting
         },
         randomTransitionInsertion: @escaping RandomTransitionInsertion = {
-            Double.random(in: 0..<1) < (1.0 / 3.0)
+            Double.random(in: 0..<1) < 0.72
         }
     ) {
         self.state = initialState
@@ -67,6 +67,18 @@ final class CatStateMachine {
             transition(to: .resting)
             scheduleCurrentState()
         }
+    }
+
+    func enterWalking() {
+        guard !state.isOuting, state != .dragged else { return }
+        transition(to: .walking)
+        scheduleCurrentState()
+    }
+
+    func enterResting() {
+        guard !state.isOuting, state != .dragged else { return }
+        transition(to: .resting)
+        scheduleCurrentState()
     }
 
     func finishTransitioning() {
@@ -208,7 +220,7 @@ final class CatStateMachine {
 
     private func enterTransitioning() {
         transition(to: .transitioning)
-        onDurationScheduled?(.transitioning, 2.0)
+        onDurationScheduled?(.transitioning, 3.6)
     }
 
     private func transition(to newState: CatState) {

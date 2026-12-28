@@ -226,6 +226,7 @@ extension AppStrings {
     var settingsStartPosition: String { language == .chinese ? "起始出现位置" : "Start position" }
     var settingsCatActivityScope: String { language == .chinese ? "宠物活动范围" : "Pet activity area" }
     var settingsCatActivityScopeDockEdge: String { language == .chinese ? "程序坞边" : "Dock edge" }
+    var settingsCatActivityScopeScreenEdges: String { language == .chinese ? "沿屏幕边缘" : "Screen edges" }
     var settingsCatActivityScopeDesktop: String { language == .chinese ? "整个桌面" : "Desktop" }
     var settingsReminderSection: String { language == .chinese ? "提醒设置" : "Reminders" }
     var settingsReminderEnabled: String { language == .chinese ? "开启提醒模式" : "Enable reminders" }

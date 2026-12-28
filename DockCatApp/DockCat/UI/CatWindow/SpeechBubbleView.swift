@@ -2,6 +2,8 @@ import AppKit
 
 @MainActor
 final class SpeechBubbleView: NSView {
+    private let contentContainer = NSView()
+    private let legacyBackgroundView = NSVisualEffectView()
     private let label = NSTextField(labelWithString: "")
     private let inputRow = NSStackView()
     private let imageView = NSImageView()
@@ -30,13 +32,69 @@ final class SpeechBubbleView: NSView {
     var onPrimary: ((String?) -> Void)?
     var onSecondary: (() -> Void)?
 
+    override var isHidden: Bool {
+        didSet {
+            if #unavailable(macOS 26.0) {
+                legacyBackgroundView.state = isHidden ? .inactive : .followsWindowActiveState
+            }
+        }
+    }
+
     override init(frame frameRect: NSRect) {
         super.init(frame: frameRect)
+        let cornerRadius: CGFloat = 20
         wantsLayer = true
-        layer?.backgroundColor = NSColor.windowBackgroundColor.withAlphaComponent(0.94).cgColor
-        layer?.cornerRadius = 8
-        layer?.borderColor = NSColor.separatorColor.cgColor
-        layer?.borderWidth = 1
+        layer?.backgroundColor = NSColor.clear.cgColor
+        layer?.cornerRadius = cornerRadius
+        layer?.cornerCurve = .continuous
+        layer?.shadowColor = NSColor.black.cgColor
+        layer?.shadowOpacity = 0.14
+        layer?.shadowRadius = 12
+        layer?.shadowOffset = CGSize(width: 0, height: -4)
+
+        contentContainer.wantsLayer = true
+        contentContainer.layer?.backgroundColor = NSColor.clear.cgColor
+
+        if #available(macOS 26.0, *) {
+            // Native macOS 26/27 Liquid Glass matching CatQuickHubPanelController.
+            let glassView = NSGlassEffectView()
+            glassView.style = .regular
+            glassView.cornerRadius = cornerRadius
+            glassView.tintColor = nil
+            glassView.contentView = contentContainer
+            glassView.translatesAutoresizingMaskIntoConstraints = false
+            addSubview(glassView)
+            NSLayoutConstraint.activate([
+                glassView.leadingAnchor.constraint(equalTo: leadingAnchor),
+                glassView.trailingAnchor.constraint(equalTo: trailingAnchor),
+                glassView.topAnchor.constraint(equalTo: topAnchor),
+                glassView.bottomAnchor.constraint(equalTo: bottomAnchor)
+            ])
+        } else {
+            layer?.borderColor = NSColor.separatorColor.withAlphaComponent(0.35).cgColor
+            layer?.borderWidth = 1
+            legacyBackgroundView.material = .popover
+            legacyBackgroundView.blendingMode = .behindWindow
+            legacyBackgroundView.state = isHidden ? .inactive : .followsWindowActiveState
+            legacyBackgroundView.wantsLayer = true
+            legacyBackgroundView.layer?.cornerRadius = cornerRadius
+            legacyBackgroundView.layer?.cornerCurve = .continuous
+            legacyBackgroundView.layer?.masksToBounds = true
+            legacyBackgroundView.translatesAutoresizingMaskIntoConstraints = false
+            addSubview(legacyBackgroundView)
+            contentContainer.translatesAutoresizingMaskIntoConstraints = false
+            addSubview(contentContainer)
+            NSLayoutConstraint.activate([
+                legacyBackgroundView.leadingAnchor.constraint(equalTo: leadingAnchor),
+                legacyBackgroundView.trailingAnchor.constraint(equalTo: trailingAnchor),
+                legacyBackgroundView.topAnchor.constraint(equalTo: topAnchor),
+                legacyBackgroundView.bottomAnchor.constraint(equalTo: bottomAnchor),
+                contentContainer.leadingAnchor.constraint(equalTo: leadingAnchor),
+                contentContainer.trailingAnchor.constraint(equalTo: trailingAnchor),
+                contentContainer.topAnchor.constraint(equalTo: topAnchor),
+                contentContainer.bottomAnchor.constraint(equalTo: bottomAnchor)
+            ])
+        }
 
         label.alignment = .center
         label.lineBreakMode = .byWordWrapping
@@ -77,7 +135,7 @@ final class SpeechBubbleView: NSView {
 
         for view in [label, inputRow, imageView, imageTitleLabel, primary, secondary] {
             view.translatesAutoresizingMaskIntoConstraints = false
-            addSubview(view)
+            contentContainer.addSubview(view)
         }
         valueLabel.translatesAutoresizingMaskIntoConstraints = false
         stepper.translatesAutoresizingMaskIntoConstraints = false
@@ -92,36 +150,45 @@ final class SpeechBubbleView: NSView {
         secondaryTopToImage = secondary.topAnchor.constraint(equalTo: imageView.bottomAnchor, constant: 8)
         secondaryTopToImageTitle = secondary.topAnchor.constraint(equalTo: imageTitleLabel.bottomAnchor, constant: 8)
         primaryToSecondary = secondary.leadingAnchor.constraint(equalTo: primary.trailingAnchor, constant: 8)
-        primaryTrailingSingle = primary.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -10)
+        primaryTrailingSingle = primary.trailingAnchor.constraint(equalTo: contentContainer.trailingAnchor, constant: -12)
         equalButtonWidths = primary.widthAnchor.constraint(equalTo: secondary.widthAnchor)
 
         NSLayoutConstraint.activate([
-            label.topAnchor.constraint(equalTo: topAnchor, constant: 10),
-            label.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 10),
-            label.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -10),
+            label.topAnchor.constraint(equalTo: contentContainer.topAnchor, constant: 12),
+            label.leadingAnchor.constraint(equalTo: contentContainer.leadingAnchor, constant: 12),
+            label.trailingAnchor.constraint(equalTo: contentContainer.trailingAnchor, constant: -12),
             inputRow.topAnchor.constraint(equalTo: label.bottomAnchor, constant: 3),
-            inputRow.centerXAnchor.constraint(equalTo: centerXAnchor),
+            inputRow.centerXAnchor.constraint(equalTo: contentContainer.centerXAnchor),
             valueLabel.widthAnchor.constraint(equalToConstant: 42),
             imageView.topAnchor.constraint(equalTo: label.bottomAnchor, constant: 0),
-            imageView.centerXAnchor.constraint(equalTo: centerXAnchor),
+            imageView.centerXAnchor.constraint(equalTo: contentContainer.centerXAnchor),
             imageView.widthAnchor.constraint(equalToConstant: 80),
             imageView.heightAnchor.constraint(equalToConstant: 80),
             imageTitleLabel.topAnchor.constraint(equalTo: imageView.bottomAnchor, constant: 2),
-            imageTitleLabel.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 12),
-            imageTitleLabel.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -12),
+            imageTitleLabel.leadingAnchor.constraint(equalTo: contentContainer.leadingAnchor, constant: 12),
+            imageTitleLabel.trailingAnchor.constraint(equalTo: contentContainer.trailingAnchor, constant: -12),
             primaryTopToLabel,
-            primary.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 10),
+            primary.leadingAnchor.constraint(equalTo: contentContainer.leadingAnchor, constant: 12),
             secondaryTopToLabel,
             primaryToSecondary,
-            secondary.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -10),
+            secondary.trailingAnchor.constraint(equalTo: contentContainer.trailingAnchor, constant: -12),
             equalButtonWidths,
-            primary.bottomAnchor.constraint(equalTo: bottomAnchor, constant: -10),
-            secondary.bottomAnchor.constraint(equalTo: bottomAnchor, constant: -10)
+            primary.bottomAnchor.constraint(equalTo: contentContainer.bottomAnchor, constant: -11),
+            secondary.bottomAnchor.constraint(equalTo: contentContainer.bottomAnchor, constant: -11)
         ])
     }
 
     required init?(coder: NSCoder) {
         fatalError("init(coder:) has not been implemented")
+    }
+
+    override func viewDidChangeEffectiveAppearance() {
+        super.viewDidChangeEffectiveAppearance()
+        if #unavailable(macOS 26.0) {
+            effectiveAppearance.performAsCurrentDrawingAppearance { [weak self] in
+                self?.layer?.borderColor = NSColor.separatorColor.withAlphaComponent(0.35).cgColor
+            }
+        }
     }
 
     func configure(message: String, primaryTitle: String, secondaryTitle: String?) {

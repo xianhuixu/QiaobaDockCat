@@ -1,6 +1,42 @@
 import CoreGraphics
 import Foundation
 
+enum ScreenPerimeterEdge: String, Codable, Equatable, CaseIterable {
+    case bottom, right, top, left
+
+    var isVertical: Bool { self == .left || self == .right }
+
+    /// Clockwise around screen: bottom -> left -> top -> right -> bottom
+    /// Counter-clockwise:       bottom -> right -> top -> left -> bottom
+    func nextEdge(clockwise: Bool) -> ScreenPerimeterEdge {
+        switch (self, clockwise) {
+        case (.bottom, true):  return .left
+        case (.left,   true):  return .top
+        case (.top,    true):  return .right
+        case (.right,  true):  return .bottom
+        case (.bottom, false): return .right
+        case (.right,  false): return .top
+        case (.top,    false): return .left
+        case (.left,   false): return .bottom
+        }
+    }
+
+    /// Rotation in flipped CALayer coords (+Y down, +angle = visual clockwise).
+    /// Places upright sprite's paws (local +Y) flush against the target screen edge.
+    var surfaceRotationRadians: CGFloat {
+        switch self {
+        case .bottom: return 0
+        case .left:   return .pi / 2
+        case .top:    return .pi
+        case .right:  return -.pi / 2
+        }
+    }
+
+    /// Upright walk sprite faces +X (right). After `surfaceRotationRadians`,
+    /// clockwise traversal is always opposite the un-mirrored facing vector.
+    func spriteMirrored(clockwise: Bool) -> Bool { clockwise }
+}
+
 enum DockEdge: Equatable {
     case bottomVisible
     case bottomHidden
@@ -25,10 +61,11 @@ struct ActivitySpace: Equatable {
         let walkRange: ClosedRange<CGFloat>
         switch edge {
         case .bottomVisible:
-            baselineY = visibleFrame.minY
+            // Tuck 3pt into the top bevel of the Dock so Qiaoba's paws sit directly on top of the Dock.
+            baselineY = visibleFrame.minY - 3
             walkRange = visibleFrame.minX ... visibleFrame.maxX
         case .bottomHidden, .left, .right, .unknown:
-            baselineY = screenFrame.minY + max(4, min(8, dockHeight))
+            baselineY = screenFrame.minY + max(0, min(4, dockHeight))
             walkRange = screenFrame.minX ... screenFrame.maxX
         }
 
@@ -54,6 +91,8 @@ struct ActivitySpace: Equatable {
         switch scope {
         case .dockEdge:
             return dockEdgeClampedPoint(point, contentWidth: contentSize.width)
+        case .screenEdges:
+            return nearestPerimeterEdge(for: point, catFrameSize: contentSize).point
         case .desktop:
             return desktopClampedPoint(point, contentSize: contentSize)
         }
@@ -73,11 +112,54 @@ struct ActivitySpace: Equatable {
 
     func walkRangeForContent(width: CGFloat, scope: CatActivityScope) -> ClosedRange<CGFloat> {
         switch scope {
-        case .dockEdge:
+        case .dockEdge, .screenEdges:
             return dockEdgeWalkRangeForContent(width: width)
         case .desktop:
             return desktopWalkRangeForContent(width: width)
         }
+    }
+
+    /// Along-edge anchor travel range for `edge`, where `catFrameSize` is the
+    /// ALREADY rotated on-screen `catView.frame.size` (width/height swapped on vertical edges).
+    func perimeterTravelRange(on edge: ScreenPerimeterEdge, catFrameSize: CGSize) -> ClosedRange<CGFloat> {
+        switch edge {
+        case .bottom, .top:
+            let upper = visibleFrame.maxX - max(0, catFrameSize.width)
+            return visibleFrame.minX ... max(visibleFrame.minX, upper)
+        case .left, .right:
+            let upper = visibleFrame.maxY - max(0, catFrameSize.height)
+            return visibleFrame.minY ... max(visibleFrame.minY, upper)
+        }
+    }
+
+    /// Bottom-left `catView` anchor (macOS screen coords, +Y up) that plants
+    /// the cat flush against `edge` of `visibleFrame`.
+    func perimeterPoint(on edge: ScreenPerimeterEdge, coord: CGFloat, catFrameSize: CGSize) -> CGPoint {
+        let range = perimeterTravelRange(on: edge, catFrameSize: catFrameSize)
+        let clamped = GeometryUtils.clamped(coord, to: range)
+        switch edge {
+        case .bottom: return CGPoint(x: clamped, y: visibleFrame.minY)
+        case .top:    return CGPoint(x: clamped, y: visibleFrame.maxY - catFrameSize.height)
+        case .left:   return CGPoint(x: visibleFrame.minX, y: clamped)
+        case .right:  return CGPoint(x: visibleFrame.maxX - catFrameSize.width, y: clamped)
+        }
+    }
+
+    /// Snaps `point` to the nearest of the 4 `visibleFrame` edges using the
+    /// destination orientation's size for accurate corner-drop resolution.
+    func nearestPerimeterEdge(
+        for point: CGPoint,
+        catFrameSize: CGSize
+    ) -> (edge: ScreenPerimeterEdge, point: CGPoint) {
+        let distances: [(ScreenPerimeterEdge, CGFloat)] = [
+            (.bottom, abs(point.y - visibleFrame.minY)),
+            (.top,    abs((point.y + catFrameSize.height) - visibleFrame.maxY)),
+            (.left,   abs(point.x - visibleFrame.minX)),
+            (.right,  abs((point.x + catFrameSize.width) - visibleFrame.maxX))
+        ]
+        let edge = distances.min(by: { $0.1 < $1.1 })?.0 ?? .bottom
+        let coord: CGFloat = edge.isVertical ? point.y : point.x
+        return (edge, perimeterPoint(on: edge, coord: coord, catFrameSize: catFrameSize))
     }
 
     func dockEdgeWalkRangeForContent(width: CGFloat) -> ClosedRange<CGFloat> {

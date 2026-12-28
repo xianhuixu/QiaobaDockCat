@@ -7,10 +7,19 @@ final class CatWindowController {
     private let rootView: NSView
     private let bubbleView: SpeechBubbleView
     private let fallbackCatSize = CGSize(width: 96, height: 96)
+    private let topHeadroom: CGFloat = 36
     private var bubbleSize = CGSize(width: 220, height: 78)
     private var imageScale: CGFloat = 0.1
+    private var logicalCanvasSize: CGSize?
+    private(set) var surfaceEdge: ScreenPerimeterEdge = .bottom
     private var currentImage: NSImage?
     private var currentSourceSize: CGSize?
+    private var currentMirrored = false
+    private var lastCommittedOrigin: CGPoint?
+    nonisolated(unsafe) private var occlusionObserver: NSObjectProtocol?
+    private(set) var isOccluded = false
+
+    var onOcclusionChanged: ((Bool) -> Void)?
 
     var catFrameSize: CGSize {
         catView.frame.size
@@ -19,6 +28,8 @@ final class CatWindowController {
     init() {
         let initialSize = CGSize(width: 240, height: 190)
         rootView = NSView(frame: NSRect(origin: .zero, size: initialSize))
+        rootView.wantsLayer = true
+        rootView.layer?.masksToBounds = false
         bubbleView = SpeechBubbleView(frame: NSRect(origin: .zero, size: bubbleSize))
         bubbleView.isHidden = true
         catView = CatView(frame: NSRect(origin: .zero, size: fallbackCatSize))
@@ -40,6 +51,30 @@ final class CatWindowController {
         panel.worksWhenModal = true
         panel.ignoresMouseEvents = false
         updateLayout(catSize: fallbackCatSize)
+        observeOcclusion()
+    }
+
+    deinit {
+        if let occlusionObserver {
+            NotificationCenter.default.removeObserver(occlusionObserver)
+        }
+    }
+
+    private func observeOcclusion() {
+        occlusionObserver = NotificationCenter.default.addObserver(
+            forName: NSWindow.didChangeOcclusionStateNotification,
+            object: panel,
+            queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated {
+                guard let self else { return }
+                let occluded = !self.panel.occlusionState.contains(.visible)
+                guard occluded != self.isOccluded else { return }
+                self.isOccluded = occluded
+                self.catView.setOccluded(occluded)
+                self.onOcclusionChanged?(occluded)
+            }
+        }
     }
 
     func show(at anchor: CGPoint) {
@@ -49,12 +84,31 @@ final class CatWindowController {
     }
 
     func hide() {
+        catView.motionMode = .none
         panel.orderOut(nil)
     }
 
     func setAnchor(_ anchor: CGPoint) {
-        let origin = CGPoint(x: anchor.x - catView.frame.minX, y: anchor.y - catView.frame.minY)
-        panel.setFrameOrigin(origin)
+        if !bubbleView.isHidden {
+            layoutWithClampedBubble(catSize: catView.frame.size, anchor: anchor)
+            lastCommittedOrigin = panel.frame.origin
+            return
+        }
+        let scale = max(1.0, panel.backingScaleFactor)
+        let rawX = anchor.x - catView.frame.minX
+        let rawY = anchor.y - catView.frame.minY
+        let alignedOrigin = CGPoint(
+            x: (rawX * scale).rounded() / scale,
+            y: (rawY * scale).rounded() / scale
+        )
+        if let prev = lastCommittedOrigin {
+            let halfPixel = 0.5 / scale
+            if abs(alignedOrigin.x - prev.x) < halfPixel && abs(alignedOrigin.y - prev.y) < halfPixel {
+                return
+            }
+        }
+        lastCommittedOrigin = alignedOrigin
+        panel.setFrameOrigin(alignedOrigin)
     }
 
     func refreshVisibilityAfterWorkspaceChange() {
@@ -63,26 +117,126 @@ final class CatWindowController {
         panel.orderFrontRegardless()
     }
 
-    func setImage(_ image: NSImage?, mirrored: Bool = false, sourceSize: CGSize? = nil) {
-        RuntimeDiagnostics.record("setImage loaded=\(image != nil) size=\(image?.size ?? .zero) mirrored=\(mirrored)")
+    func setLogicalCanvasSize(_ size: CGSize?) {
+        let valid: CGSize?
+        if let size, size.width > 0, size.height > 0 {
+            valid = size
+        } else {
+            valid = nil
+        }
+        guard valid != logicalCanvasSize else { return }
         let anchor = currentAnchor()
-        currentImage = image
-        currentSourceSize = sourceSize
-        catView.image = image
-        catView.isMirrored = mirrored
-        updateLayout(catSize: scaledSize(for: image, sourceSize: sourceSize))
+        logicalCanvasSize = valid
+        lastCommittedOrigin = nil
+        updateLayout(catSize: scaledSize(for: currentImage, sourceSize: currentSourceSize))
         if panel.isVisible {
             setAnchor(anchor)
         }
     }
 
+    func setImage(
+        _ image: NSImage?,
+        cgImage: CGImage? = nil,
+        mirrored: Bool = false,
+        sourceSize: CGSize? = nil,
+        motionMode: CatMotionMode? = nil,
+        preserveCenterX: Bool = false,
+        surfaceEdge newEdge: ScreenPerimeterEdge? = nil,
+        crossFadeDuration: CFTimeInterval = 0
+    ) {
+        let edgeChanged = (newEdge != nil && newEdge != surfaceEdge)
+        if let newEdge {
+            surfaceEdge = newEdge
+        }
+        let newSize = scaledSize(for: image, sourceSize: sourceSize)
+        if !edgeChanged && catView.frame.size == newSize && bubbleView.isHidden {
+            currentImage = image
+            currentSourceSize = sourceSize
+            currentMirrored = mirrored
+            catView.update(
+                image: image,
+                cgImage: cgImage,
+                mirrored: mirrored,
+                motionMode: motionMode,
+                surfaceEdge: surfaceEdge,
+                crossFadeDuration: crossFadeDuration
+            )
+            return
+        }
+
+        RuntimeDiagnostics.record("setImage loaded=\(image != nil) size=\(image?.size ?? .zero) mirrored=\(mirrored) edge=\(surfaceEdge.rawValue)")
+        let oldAnchor = currentAnchor()
+        let oldCenterX = oldAnchor.x + catView.frame.width / 2
+        currentImage = image
+        currentSourceSize = sourceSize
+        currentMirrored = mirrored
+        lastCommittedOrigin = nil
+        updateLayout(catSize: newSize)
+        catView.update(
+            image: image,
+            cgImage: cgImage,
+            mirrored: mirrored,
+            motionMode: motionMode,
+            surfaceEdge: surfaceEdge,
+            crossFadeDuration: crossFadeDuration
+        )
+        if panel.isVisible {
+            if preserveCenterX && !surfaceEdge.isVertical {
+                setAnchor(CGPoint(x: oldCenterX - newSize.width / 2, y: oldAnchor.y))
+            } else {
+                setAnchor(oldAnchor)
+            }
+        }
+    }
+
+    func setSurfaceEdge(_ edge: ScreenPerimeterEdge) {
+        guard edge != surfaceEdge else { return }
+        surfaceEdge = edge
+        let newSize = scaledSize(for: currentImage, sourceSize: currentSourceSize)
+        lastCommittedOrigin = nil
+        updateLayout(catSize: newSize)
+        catView.update(image: currentImage, mirrored: currentMirrored, motionMode: nil, surfaceEdge: edge)
+    }
+
+    func setAnimationFrame(_ image: NSImage, mirrored: Bool, sourceSize: CGSize) {
+        currentImage = image
+        currentSourceSize = sourceSize
+        currentMirrored = mirrored
+        catView.update(image: image, mirrored: mirrored, motionMode: nil, surfaceEdge: nil)
+    }
+
+    /// Zero-copy CGImage animation frame swap (skips layout/NSImage overhead on hot ticks).
+    func setAnimationCGFrame(_ cgImage: CGImage, mirrored: Bool) {
+        currentMirrored = mirrored
+        catView.setFrame(cgImage, mirrored: mirrored)
+    }
+
+    func setMotionMode(_ mode: CatMotionMode) {
+        catView.motionMode = mode
+    }
+
     func setMirrored(_ mirrored: Bool) {
+        guard mirrored != currentMirrored else { return }
+        currentMirrored = mirrored
         catView.isMirrored = mirrored
+    }
+
+    func clearImageCache() {
+        catView.clearImageCache()
+    }
+
+    func playHappyHop() {
+        catView.playHappyHop()
+    }
+
+    func emitReactionSymbol(_ symbol: String, color: NSColor) {
+        catView.emitReactionSymbol(symbol, color: color)
     }
 
     func setImageScale(percent: Double) {
         let anchor = currentAnchor()
         imageScale = CGFloat(max(1, min(100, percent)) / 100)
+        lastCommittedOrigin = nil
         updateLayout(catSize: scaledSize(for: currentImage, sourceSize: currentSourceSize))
         if panel.isVisible {
             setAnchor(anchor)
@@ -159,20 +313,25 @@ final class CatWindowController {
     }
 
     private func scaledSize(for image: NSImage?, sourceSize: CGSize? = nil) -> CGSize {
-        if let sourceSize, sourceSize.width > 0, sourceSize.height > 0 {
-            return CGSize(width: sourceSize.width * imageScale, height: sourceSize.height * imageScale)
+        let base: CGSize
+        if let logicalCanvasSize, logicalCanvasSize.width > 0, logicalCanvasSize.height > 0 {
+            base = CGSize(width: logicalCanvasSize.width * imageScale, height: logicalCanvasSize.height * imageScale)
+        } else if let sourceSize, sourceSize.width > 0, sourceSize.height > 0 {
+            base = CGSize(width: sourceSize.width * imageScale, height: sourceSize.height * imageScale)
+        } else if let image, image.size.width > 0, image.size.height > 0 {
+            base = CGSize(width: image.size.width * imageScale, height: image.size.height * imageScale)
+        } else {
+            base = fallbackCatSize
         }
-        guard let image, image.size.width > 0, image.size.height > 0 else {
-            return fallbackCatSize
-        }
-        return CGSize(width: image.size.width * imageScale, height: image.size.height * imageScale)
+        return surfaceEdge.isVertical ? CGSize(width: base.height, height: base.width) : base
     }
 
     private func updateLayout(catSize: CGSize) {
         let activeBubbleSize = bubbleView.isHidden ? .zero : bubbleSize
         let bubbleSpacing: CGFloat = bubbleView.isHidden ? 0 : 16
+        let extraTop: CGFloat = (bubbleView.isHidden && surfaceEdge == .bottom) ? topHeadroom : 0
         let rootWidth = max(catSize.width, activeBubbleSize.width)
-        let rootHeight = catSize.height + activeBubbleSize.height + bubbleSpacing
+        let rootHeight = catSize.height + activeBubbleSize.height + bubbleSpacing + extraTop
         rootView.frame = NSRect(x: 0, y: 0, width: rootWidth, height: rootHeight)
         catView.frame = NSRect(
             x: (rootWidth - catSize.width) / 2,
@@ -191,15 +350,73 @@ final class CatWindowController {
 
     private func updateLayoutPreservingAnchor(catSize: CGSize) {
         let anchor = currentAnchor()
+        if !bubbleView.isHidden {
+            layoutWithClampedBubble(catSize: catSize, anchor: anchor)
+            return
+        }
         updateLayout(catSize: catSize)
         if panel.isVisible {
             setAnchor(anchor)
         }
     }
 
+    /// Keeps `catView` pinned at `anchor` while clamping `bubbleView` strictly inside the
+    /// active screen's `visibleFrame` so banners never clip off the left, right, or top edge.
+    private func layoutWithClampedBubble(catSize: CGSize, anchor: CGPoint) {
+        let catScreenRect = NSRect(origin: anchor, size: catSize)
+        let centerPoint = NSPoint(x: catScreenRect.midX, y: catScreenRect.midY)
+        let screen = NSScreen.screens.first { $0.frame.contains(centerPoint) }
+            ?? NSScreen.main
+            ?? NSScreen.screens.first
+        let visible = screen?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
+        let margin: CGFloat = 10
+        let spacing: CGFloat = 8
+
+        let minBubbleX = visible.minX + margin
+        let maxBubbleX = max(minBubbleX, visible.maxX - margin - bubbleSize.width)
+        let idealBubbleX = catScreenRect.midX - bubbleSize.width / 2
+        let bubbleX = min(maxBubbleX, max(minBubbleX, idealBubbleX))
+
+        let minBubbleY = visible.minY + margin
+        let maxBubbleY = max(minBubbleY, visible.maxY - margin - bubbleSize.height)
+        // Trim transparent headroom inside the 640x640 canvas (after paw sink) so banner sits close to Qiaoba's ears.
+        let canvasHeadroom: CGFloat = surfaceEdge.isVertical ? 0 : (catScreenRect.height * 0.30)
+        let aboveY = catScreenRect.maxY - canvasHeadroom + 4
+        let belowY = catScreenRect.minY - spacing - bubbleSize.height
+        let bubbleY: CGFloat
+        if aboveY <= maxBubbleY {
+            bubbleY = max(minBubbleY, aboveY)
+        } else if belowY >= minBubbleY {
+            bubbleY = min(maxBubbleY, belowY)
+        } else {
+            bubbleY = min(maxBubbleY, max(minBubbleY, aboveY))
+        }
+
+        let bubbleScreenRect = NSRect(origin: CGPoint(x: bubbleX, y: bubbleY), size: bubbleSize)
+        // Add subtle padding around bubble shadow so soft drop shadow isn't clipped by window bounds.
+        let shadowPad: CGFloat = 8
+        let paddedBubble = bubbleScreenRect.insetBy(dx: -shadowPad, dy: -shadowPad)
+        let unionRect = catScreenRect.union(paddedBubble)
+
+        rootView.frame = NSRect(origin: .zero, size: unionRect.size)
+        catView.frame = NSRect(
+            x: catScreenRect.minX - unionRect.minX,
+            y: catScreenRect.minY - unionRect.minY,
+            width: catScreenRect.width,
+            height: catScreenRect.height
+        )
+        bubbleView.frame = NSRect(
+            x: bubbleScreenRect.minX - unionRect.minX,
+            y: bubbleScreenRect.minY - unionRect.minY,
+            width: bubbleScreenRect.width,
+            height: bubbleScreenRect.height
+        )
+        panel.setFrame(unionRect, display: true)
+    }
+
     private func textBubbleSize(message: String, width: CGFloat, minimumHeight: CGFloat) -> CGSize {
-        let textHeight = measuredTextHeight(message, width: width - 20)
-        return CGSize(width: width, height: max(minimumHeight, ceil(textHeight) + 64))
+        let textHeight = measuredTextHeight(message, width: width - 22)
+        return CGSize(width: width, height: max(minimumHeight, ceil(textHeight) + 72))
     }
 
     private func inputBubbleSize(message: String, width: CGFloat, minimumHeight: CGFloat) -> CGSize {

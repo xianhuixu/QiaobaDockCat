@@ -2,6 +2,7 @@ import Foundation
 
 enum CatActivityScope: String, Codable, Equatable, Hashable, CaseIterable {
     case dockEdge
+    case screenEdges
     case desktop
 }
 
@@ -100,10 +101,10 @@ struct AppSettings: Codable, Equatable {
 
     static let defaults = AppSettings(
         language: .chinese,
-        catName: "栗子",
-        catIdentifier: "Lizz",
-        userSalutation: "妈妈",
-        selectedAssetPackID: "default-lizz",
+        catName: "乔巴",
+        catIdentifier: "Qiaoba",
+        userSalutation: "铲屎官",
+        selectedAssetPackID: "default-qiaoba",
         remindersEnabled: true,
         waterReminderInterval: 30 * 60,
         waterReminderMessageSuffix: "该喝水啦",
@@ -118,8 +119,8 @@ struct AppSettings: Codable, Equatable {
         restDurationMaximum: 5 * 60,
         walkDurationMinimum: 2 * 60,
         walkDurationMaximum: 5 * 60,
-        walkBaseSpeed: 36,
-        catScalePercent: 15,
+        walkBaseSpeed: 38,
+        catScalePercent: 16,
         startPositionPercent: 75,
         catActivityScope: .dockEdge,
         activityDisplayID: nil,
@@ -134,10 +135,10 @@ struct AppSettings: Codable, Equatable {
         case .english:
             return AppSettings(
                 language: .english,
-                catName: "Lizz",
-                catIdentifier: "Lizz",
-                userSalutation: "Mom",
-                selectedAssetPackID: "default-lizz",
+                catName: "Qiaoba",
+                catIdentifier: "Qiaoba",
+                userSalutation: "Human",
+                selectedAssetPackID: "default-qiaoba",
                 remindersEnabled: true,
                 waterReminderInterval: 30 * 60,
                 waterReminderMessageSuffix: "time to drink some water.",
@@ -152,8 +153,8 @@ struct AppSettings: Codable, Equatable {
                 restDurationMaximum: 5 * 60,
                 walkDurationMinimum: 2 * 60,
                 walkDurationMaximum: 5 * 60,
-                walkBaseSpeed: 36,
-                catScalePercent: 15,
+                walkBaseSpeed: 38,
+                catScalePercent: 16,
                 startPositionPercent: 75,
                 catActivityScope: .dockEdge,
                 activityDisplayID: nil,

@@ -26,7 +26,11 @@ struct CatAssetPack: Equatable {
     }
 
     var walkAnimationDirectoryURL: URL {
-        rootURL.appendingPathComponent("animations/walk", isDirectory: true)
+        animationDirectoryURL(named: "walk")
+    }
+
+    func animationDirectoryURL(named name: String) -> URL {
+        rootURL.appendingPathComponent("animations/\(name)", isDirectory: true)
     }
 
     var sleepIconURL: URL? {

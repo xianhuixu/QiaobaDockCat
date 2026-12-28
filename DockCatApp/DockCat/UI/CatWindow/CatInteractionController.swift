@@ -41,6 +41,8 @@ final class CatInteractionController {
         let point = event.locationInWindow.screenPoint(window: event.window)
         if dragging {
             onEndDrag?(point)
+        } else {
+            onClick?(event)
         }
         mouseDownScreenPoint = nil
         dragging = false
@@ -51,6 +53,7 @@ final class CatInteractionController {
     }
 }
 
+@MainActor
 private extension CGPoint {
     func screenPoint(window: NSWindow?) -> CGPoint {
         guard let window else { return self }

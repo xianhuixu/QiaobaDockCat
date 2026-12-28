@@ -1,9 +1,9 @@
 {
-  "id": "default-lizz",
-  "name": "Lizz",
-  "author": "Auwuua",
-  "canvas_width": 1280,
-  "canvas_height": 1280,
+  "id": "default-qiaoba",
+  "name": "乔巴",
+  "author": "Lion & Antigravity x Model Squad x Google Flow",
+  "canvas_width": 640,
+  "canvas_height": 640,
   "default_anchor": {
     "x": 0.5,
     "y": 0.88
@@ -16,8 +16,188 @@
   },
   "animations": {
     "walk": {
-      "fps": 3,
+      "fps": 12.0,
+      "frames": [
+        "animations/walk/walk_01.png",
+        "animations/walk/walk_02.png",
+        "animations/walk/walk_03.png",
+        "animations/walk/walk_04.png",
+        "animations/walk/walk_05.png",
+        "animations/walk/walk_06.png",
+        "animations/walk/walk_07.png",
+        "animations/walk/walk_08.png",
+        "animations/walk/walk_09.png",
+        "animations/walk/walk_10.png",
+        "animations/walk/walk_11.png",
+        "animations/walk/walk_12.png",
+        "animations/walk/walk_13.png",
+        "animations/walk/walk_14.png"
+      ]
+    },
+    "idle": {
+      "fps": 8.0,
+      "frames": [
+        "animations/idle/idle_01.png",
+        "animations/idle/idle_02.png",
+        "animations/idle/idle_03.png",
+        "animations/idle/idle_04.png",
+        "animations/idle/idle_05.png",
+        "animations/idle/idle_06.png",
+        "animations/idle/idle_07.png",
+        "animations/idle/idle_08.png",
+        "animations/idle/idle_09.png",
+        "animations/idle/idle_10.png",
+        "animations/idle/idle_11.png",
+        "animations/idle/idle_12.png",
+        "animations/idle/idle_13.png",
+        "animations/idle/idle_14.png",
+        "animations/idle/idle_15.png",
+        "animations/idle/idle_16.png"
+      ]
+    },
+    "thinking": {
+      "fps": 7.0,
+      "frames": []
+    },
+    "rest_loaf": {
+      "fps": 7.0,
+      "frames": [
+        "animations/rest_loaf/rest_loaf_01.png",
+        "animations/rest_loaf/rest_loaf_02.png",
+        "animations/rest_loaf/rest_loaf_03.png",
+        "animations/rest_loaf/rest_loaf_04.png",
+        "animations/rest_loaf/rest_loaf_05.png",
+        "animations/rest_loaf/rest_loaf_06.png",
+        "animations/rest_loaf/rest_loaf_07.png",
+        "animations/rest_loaf/rest_loaf_08.png",
+        "animations/rest_loaf/rest_loaf_09.png",
+        "animations/rest_loaf/rest_loaf_10.png",
+        "animations/rest_loaf/rest_loaf_11.png",
+        "animations/rest_loaf/rest_loaf_12.png"
+      ]
+    },
+    "stretch": {
+      "fps": 10.0,
+      "frames": [
+        "animations/stretch/stretch_01.png",
+        "animations/stretch/stretch_02.png",
+        "animations/stretch/stretch_03.png",
+        "animations/stretch/stretch_04.png",
+        "animations/stretch/stretch_05.png",
+        "animations/stretch/stretch_06.png",
+        "animations/stretch/stretch_07.png",
+        "animations/stretch/stretch_08.png",
+        "animations/stretch/stretch_09.png",
+        "animations/stretch/stretch_10.png",
+        "animations/stretch/stretch_11.png",
+        "animations/stretch/stretch_12.png",
+        "animations/stretch/stretch_13.png",
+        "animations/stretch/stretch_14.png",
+        "animations/stretch/stretch_15.png",
+        "animations/stretch/stretch_16.png",
+        "animations/stretch/stretch_17.png",
+        "animations/stretch/stretch_18.png"
+      ]
+    },
+    "yawn": {
+      "fps": 10.0,
+      "frames": [
+        "animations/yawn/yawn_01.png",
+        "animations/yawn/yawn_02.png",
+        "animations/yawn/yawn_03.png",
+        "animations/yawn/yawn_04.png",
+        "animations/yawn/yawn_05.png",
+        "animations/yawn/yawn_06.png",
+        "animations/yawn/yawn_07.png",
+        "animations/yawn/yawn_08.png",
+        "animations/yawn/yawn_09.png",
+        "animations/yawn/yawn_10.png",
+        "animations/yawn/yawn_11.png",
+        "animations/yawn/yawn_12.png",
+        "animations/yawn/yawn_13.png",
+        "animations/yawn/yawn_14.png",
+        "animations/yawn/yawn_15.png",
+        "animations/yawn/yawn_16.png",
+        "animations/yawn/yawn_17.png",
+        "animations/yawn/yawn_18.png"
+      ]
+    },
+    "held": {
+      "fps": 9.0,
+      "frames": [
+        "animations/held/held_01.png",
+        "animations/held/held_02.png",
+        "animations/held/held_03.png",
+        "animations/held/held_04.png",
+        "animations/held/held_05.png",
+        "animations/held/held_06.png",
+        "animations/held/held_07.png",
+        "animations/held/held_08.png",
+        "animations/held/held_09.png",
+        "animations/held/held_10.png",
+        "animations/held/held_11.png",
+        "animations/held/held_12.png",
+        "animations/held/held_13.png",
+        "animations/held/held_14.png"
+      ]
+    },
+    "pounce_crouch": {
+      "fps": 10.0,
+      "frames": [
+        "animations/pounce_crouch/pounce_crouch_01.png",
+        "animations/pounce_crouch/pounce_crouch_02.png",
+        "animations/pounce_crouch/pounce_crouch_03.png",
+        "animations/pounce_crouch/pounce_crouch_04.png",
+        "animations/pounce_crouch/pounce_crouch_05.png",
+        "animations/pounce_crouch/pounce_crouch_06.png",
+        "animations/pounce_crouch/pounce_crouch_07.png",
+        "animations/pounce_crouch/pounce_crouch_08.png",
+        "animations/pounce_crouch/pounce_crouch_09.png",
+        "animations/pounce_crouch/pounce_crouch_10.png",
+        "animations/pounce_crouch/pounce_crouch_11.png",
+        "animations/pounce_crouch/pounce_crouch_12.png",
+        "animations/pounce_crouch/pounce_crouch_13.png",
+        "animations/pounce_crouch/pounce_crouch_14.png"
+      ]
+    },
+    "nose_lick": {
+      "fps": 8.0,
+      "frames": []
+    },
+    "groom_paw": {
+      "fps": 9.0,
+      "frames": [
+        "animations/groom_paw/groom_paw_01.png",
+        "animations/groom_paw/groom_paw_02.png",
+        "animations/groom_paw/groom_paw_03.png",
+        "animations/groom_paw/groom_paw_04.png",
+        "animations/groom_paw/groom_paw_05.png",
+        "animations/groom_paw/groom_paw_06.png",
+        "animations/groom_paw/groom_paw_07.png",
+        "animations/groom_paw/groom_paw_08.png",
+        "animations/groom_paw/groom_paw_09.png",
+        "animations/groom_paw/groom_paw_10.png",
+        "animations/groom_paw/groom_paw_11.png",
+        "animations/groom_paw/groom_paw_12.png",
+        "animations/groom_paw/groom_paw_13.png",
+        "animations/groom_paw/groom_paw_14.png"
+      ]
+    },
+    "belly_lounge": {
+      "fps": 6.5,
+      "frames": []
+    },
+    "tail_swish": {
+      "fps": 8.0,
+      "frames": []
+    },
+    "curled_sleep": {
+      "fps": 6.0,
       "frames": []
     }
+  },
+  "app_icons": {
+    "sleep": "app_icons/icon_sleep.png",
+    "empty": "app_icons/icon_empty.png"
   }
 }
