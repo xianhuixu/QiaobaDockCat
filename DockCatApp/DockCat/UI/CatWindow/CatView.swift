@@ -114,6 +114,8 @@ final class CatView: NSView {
 
     private var lastLaidOutBoundsSize: CGSize = .zero
     private var lastLaidOutEdge: ScreenPerimeterEdge = .bottom
+    private var lastLaidOutImageSize: CGSize = .zero
+    private var currentCGImage: CGImage?
     private var hasValidSpriteLayout = false
 
     /// Ultra-fast zero-copy frame swap path for active animations.
@@ -123,6 +125,7 @@ final class CatView: NSView {
             || lastLaidOutBoundsSize != bounds.size
             || lastLaidOutEdge != _surfaceEdge
 
+        currentCGImage = cgImage
         CATransaction.begin()
         CATransaction.setDisableActions(true)
         spriteLayer.contents = cgImage
@@ -169,6 +172,7 @@ final class CatView: NSView {
         _isMirrored = mirrored
 
         let resolvedCG = providedCGImage ?? image.flatMap { cgImage(for: $0) }
+        currentCGImage = resolvedCG
         if let cg = resolvedCG {
             if crossFadeDuration > 0 && hadPreviousContents {
                 let transition = CATransition()
@@ -258,6 +262,7 @@ final class CatView: NSView {
         applyAnchorAndPosition(for: target)
         lastLaidOutBoundsSize = bounds.size
         lastLaidOutEdge = _surfaceEdge
+        lastLaidOutImageSize = imageSize
         hasValidSpriteLayout = true
     }
 
@@ -561,6 +566,102 @@ final class CatView: NSView {
             width: size.width,
             height: size.height
         )
+    }
+
+    override func hitTest(_ point: NSPoint) -> NSView? {
+        guard !isHidden, alphaValue > 0.01 else { return nil }
+        let localPoint = convert(point, from: superview)
+        guard bounds.contains(localPoint) else { return nil }
+        guard let cg = currentCGImage, hasValidSpriteLayout else { return nil }
+
+        // Inverse-rotate from CatView bounds into surfaceLayer's local coordinate space.
+        let localSize = _surfaceEdge.isVertical
+            ? CGSize(width: bounds.height, height: bounds.width)
+            : bounds.size
+        let dx = localPoint.x - bounds.midX
+        let dy = localPoint.y - bounds.midY
+        let angle = -_surfaceEdge.surfaceRotationRadians
+        let cosA = cos(angle)
+        let sinA = sin(angle)
+        let surfacePt = CGPoint(
+            x: (dx * cosA - dy * sinA) + localSize.width / 2,
+            y: (dx * sinA + dy * cosA) + localSize.height / 2
+        )
+
+        let target = bottomAlignedAspectFitRect(
+            imageSize: lastLaidOutImageSize,
+            in: CGRect(origin: .zero, size: localSize)
+        )
+        guard target.width > 0, target.height > 0, target.contains(surfacePt) else {
+            return nil
+        }
+
+        var u = (surfacePt.x - target.minX) / target.width
+        let v = (surfacePt.y - target.minY) / target.height
+        if _isMirrored {
+            u = 1.0 - u
+        }
+
+        let px = Int((u * CGFloat(cg.width)).rounded(.down))
+        let py = Int((v * CGFloat(cg.height)).rounded(.down))
+        return isOpaqueNear(cgImage: cg, x: px, y: py, radius: 2, threshold: 28) ? self : nil
+    }
+
+    /// Zero-copy pixel alpha hit check directly against the backing CGImage buffer.
+    private func isOpaqueNear(cgImage: CGImage, x: Int, y: Int, radius: Int, threshold: UInt8) -> Bool {
+        let width = cgImage.width
+        let height = cgImage.height
+        guard width > 0, height > 0, x >= 0, x < width, y >= 0, y < height else {
+            return false
+        }
+        guard let alphaOffset = Self.alphaByteOffset(for: cgImage),
+              let cfData = cgImage.dataProvider?.data,
+              let basePtr = CFDataGetBytePtr(cfData) else {
+            return true
+        }
+        let dataLength = CFDataGetLength(cfData)
+        let bytesPerRow = cgImage.bytesPerRow
+        let bytesPerPixel = cgImage.bitsPerPixel / 8
+
+        let minY = max(0, y - radius)
+        let maxY = min(height - 1, y + radius)
+        let minX = max(0, x - radius)
+        let maxX = min(width - 1, x + radius)
+
+        for row in minY...maxY {
+            let rowOffset = row * bytesPerRow
+            for col in minX...maxX {
+                let offset = rowOffset + col * bytesPerPixel + alphaOffset
+                if offset >= 0 && offset < dataLength && basePtr[offset] >= threshold {
+                    return true
+                }
+            }
+        }
+        return false
+    }
+
+    private static func alphaByteOffset(for cgImage: CGImage) -> Int? {
+        guard cgImage.bitsPerComponent == 8 else { return nil }
+        let alphaInfo = cgImage.alphaInfo
+        switch alphaInfo {
+        case .none, .noneSkipFirst, .noneSkipLast:
+            return nil
+        case .alphaOnly:
+            return cgImage.bitsPerPixel == 8 ? 0 : nil
+        default:
+            break
+        }
+        guard cgImage.bitsPerPixel == 32 else { return nil }
+        let byteOrder = cgImage.bitmapInfo.intersection(.byteOrderMask)
+        let isLittleEndian32 = (byteOrder == .byteOrder32Little)
+        switch alphaInfo {
+        case .premultipliedFirst, .first:
+            return isLittleEndian32 ? 3 : 0
+        case .premultipliedLast, .last:
+            return isLittleEndian32 ? 0 : 3
+        default:
+            return nil
+        }
     }
 
     override func mouseDown(with event: NSEvent) {

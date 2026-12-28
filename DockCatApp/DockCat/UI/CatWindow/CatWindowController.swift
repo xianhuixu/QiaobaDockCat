@@ -1,5 +1,21 @@
 import AppKit
 
+/// Root container that forwards hit testing strictly to interactive subviews
+/// (the visible speech bubble or opaque pixels of Qiaoba), letting clicks on
+/// transparent surrounding pixels pass straight through to windows underneath.
+private final class PassThroughRootView: NSView {
+    override func hitTest(_ point: NSPoint) -> NSView? {
+        for subview in subviews.reversed() {
+            guard !subview.isHidden, subview.alphaValue > 0.01 else { continue }
+            let localPoint = convert(point, from: superview)
+            if let hit = subview.hitTest(localPoint) {
+                return hit
+            }
+        }
+        return nil
+    }
+}
+
 @MainActor
 final class CatWindowController {
     let panel: NSPanel
@@ -27,7 +43,7 @@ final class CatWindowController {
 
     init() {
         let initialSize = CGSize(width: 240, height: 190)
-        rootView = NSView(frame: NSRect(origin: .zero, size: initialSize))
+        rootView = PassThroughRootView(frame: NSRect(origin: .zero, size: initialSize))
         rootView.wantsLayer = true
         rootView.layer?.masksToBounds = false
         bubbleView = SpeechBubbleView(frame: NSRect(origin: .zero, size: bubbleSize))
