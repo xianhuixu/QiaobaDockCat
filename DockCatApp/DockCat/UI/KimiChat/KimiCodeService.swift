@@ -41,6 +41,7 @@ final class KimiCodeService: ObservableObject {
     private var assistantMessageID: UUID?
     private var rawAssistantText = ""
     private var injectedProtocolForCurrentSession = false
+    private var receivedJSONEvent = false
     private var stdoutBuffer = Data()
     private var stderrBuffer = Data()
     private var stdoutReachedEOF = false
@@ -124,20 +125,25 @@ final class KimiCodeService: ObservableObject {
             return
         }
 
-        let effectivePrompt: String
-        if !injectedProtocolForCurrentSession {
-            effectivePrompt = QiaobaCommandParser.sessionProtocolPreamble + "\n" + trimmedPrompt
-            injectedProtocolForCurrentSession = true
-        } else {
-            effectivePrompt = trimmedPrompt
+        var promptSections: [String] = []
+        let shouldInjectProtocol = !injectedProtocolForCurrentSession
+        if shouldInjectProtocol {
+            promptSections.append(QiaobaCommandParser.sessionProtocolPreamble)
         }
+        if permissionMode == .standard {
+            promptSections.append(
+                "[权限模式：安全问答] 本次对话处于只读安全模式：请勿修改、创建或删除任何本地文件，也勿执行会改变系统/仓库状态的写操作或命令；如需改动请给出建议步骤即可（但允许按协议使用 [[QIAOBA:...]] 控制桌面宠物乔巴）。"
+            )
+        }
+        promptSections.append(trimmedPrompt)
+        let effectivePrompt = promptSections.joined(separator: "\n")
 
+        // Note: Kimi Code CLI 2.11+ forbids combining `--prompt` (`-p`) with `--yolo`/`--auto`.
+        // Non-interactive `-p` already supports autonomous tool execution; `--yolo` is only passed
+        // during interactive Terminal handoff (`openInTerminal`).
         var arguments = ["-p", effectivePrompt, "--output-format", "stream-json"]
         if let sessionID = currentSessionID?.trimmingCharacters(in: .whitespacesAndNewlines), !sessionID.isEmpty {
             arguments.append(contentsOf: ["-S", sessionID])
-        }
-        if permissionMode == .yolo {
-            arguments.append("--yolo")
         }
 
         let runID = UUID()
@@ -209,12 +215,16 @@ final class KimiCodeService: ObservableObject {
         }
 
         let placeholder = KimiChatMessage(role: .assistant, text: "", isStreaming: true)
+        if shouldInjectProtocol {
+            injectedProtocolForCurrentSession = true
+        }
         activeRunID = runID
         runningProcess = process
         stdoutPipe = outPipe
         stderrPipe = errPipe
         assistantMessageID = placeholder.id
         rawAssistantText = ""
+        receivedJSONEvent = false
         stdoutBuffer = Data()
         stderrBuffer = Data()
         stdoutReachedEOF = false
@@ -251,6 +261,7 @@ final class KimiCodeService: ObservableObject {
         assistantMessageID = nil
         rawAssistantText = ""
         injectedProtocolForCurrentSession = false
+        receivedJSONEvent = false
         stdoutBuffer = Data()
         stderrBuffer = Data()
         stdoutReachedEOF = false
@@ -275,6 +286,9 @@ final class KimiCodeService: ObservableObject {
         var command = "cd \(Self.shellSingleQuoted(workingDirectory)) && \(Self.shellSingleQuoted(executablePath))"
         if let sessionID = currentSessionID?.trimmingCharacters(in: .whitespacesAndNewlines), !sessionID.isEmpty {
             command += " -S \(Self.shellSingleQuoted(sessionID))"
+        }
+        for flag in permissionMode.terminalArguments {
+            command += " \(Self.shellSingleQuoted(flag))"
         }
 
         let appleScriptLiteral = command
@@ -547,6 +561,9 @@ final class KimiCodeService: ObservableObject {
             }
 
             if didFail {
+                if currentSessionID == nil {
+                    injectedProtocolForCurrentSession = false
+                }
                 if wasSignaled {
                     statusText = "执行被中断"
                 } else if status != 0 {
@@ -572,6 +589,7 @@ final class KimiCodeService: ObservableObject {
         activeRunID = nil
         assistantMessageID = nil
         rawAssistantText = ""
+        receivedJSONEvent = false
         stdoutBuffer = Data()
         stderrBuffer = Data()
         stdoutReachedEOF = false
@@ -614,10 +632,16 @@ final class KimiCodeService: ObservableObject {
               let object = try? JSONSerialization.jsonObject(with: data),
               let event = object as? [String: Any]
         else {
-            applyAssistantText(line, isDelta: false)
-            statusText = "正在回复…"
+            // In `--output-format stream-json`, child shell commands executed by Kimi's Bash tool
+            // can print raw non-JSON lines directly to stdout. Once we know we are in a JSON stream,
+            // ignore those raw tool lines so they do not pollute the assistant's reply bubble.
+            if !receivedJSONEvent {
+                applyAssistantText(line, isDelta: false)
+                statusText = "正在回复…"
+            }
             return
         }
+        receivedJSONEvent = true
         handleEvent(event)
     }
 
@@ -647,8 +671,11 @@ final class KimiCodeService: ObservableObject {
         let roleIsThought = role == "thought" || role == "thinking" || role == "reasoning"
         let typeIsTool = isToolType(typeValue) || isToolType(subtypeValue)
         let typeIsThought = isThoughtType(typeValue) || isThoughtType(subtypeValue)
+        let hasToolCallsArray = (event["tool_calls"] as? [Any])?.isEmpty == false
+            || (message["tool_calls"] as? [Any])?.isEmpty == false
         let hasTool = roleIsTool
             || typeIsTool
+            || hasToolCallsArray
             || containsSpecialContent(contentValue, matching: isToolType)
             || containsSpecialContent(deltaValue, matching: isToolType)
         let hasThought = roleIsThought
@@ -881,7 +908,7 @@ final class KimiCodeService: ObservableObject {
                 return name
             }
         }
-        for key in ["delta", "content", "tool", "function"] {
+        for key in ["delta", "content", "tool", "function", "tool_calls"] {
             if let name = findToolName(in: dictionary[key]) {
                 return name
             }

@@ -33,13 +33,15 @@ enum KimiPermissionMode: String, Codable, CaseIterable, Sendable {
     var explanation: String {
         switch self {
         case .standard:
-            return "只向 Kimi Code 提问，不附加自动执行参数。"
+            return "安全问答模式：约束 Kimi 仅回答问题与只读分析，不修改文件或执行写操作命令（指挥乔巴动作照常生效）。"
         case .yolo:
-            return "使用 --yolo，让 Kimi Code 可以直接调用工具并执行命令。请确认当前工作目录与任务可信。"
+            return "自动执行模式：允许 Kimi Code 直接调用工具、编辑文件并执行命令；在终端中接力时自动附带 --yolo。请确认当前工作目录可信。"
         }
     }
 
-    var commandLineArguments: [String] {
+    /// Arguments for interactive Terminal handoff (`openInTerminal`).
+    /// Note: Kimi Code CLI 2.11+ forbids combining `--yolo` with non-interactive `-p`/`--prompt`.
+    var terminalArguments: [String] {
         switch self {
         case .standard:
             return []

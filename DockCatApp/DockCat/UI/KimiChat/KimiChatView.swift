@@ -169,11 +169,6 @@ struct KimiChatView: View {
                             .font(.system(size: 10.5, weight: .semibold))
                         Text(mode.displayName)
                             .font(.system(size: 11.5, weight: .semibold))
-                        if mode == .yolo {
-                            Text("--yolo")
-                                .font(.system(size: 9, weight: .medium, design: .monospaced))
-                                .opacity(isSelected ? 0.82 : 0.56)
-                        }
                     }
                     .foregroundStyle(isSelected ? permissionTint(for: mode) : Color(nsColor: .secondaryLabelColor))
                     .padding(.horizontal, 8)
@@ -527,7 +522,7 @@ struct KimiChatView: View {
                 if service.isRunning {
                     Text("可继续输入，停止后发送")
                 } else {
-                    Text(service.permissionMode == .yolo ? "自动执行已开启" : "安全问答模式")
+                    Text(service.permissionMode == .yolo ? "自动执行模式（允许工具/改文件）" : "安全问答模式（仅问答/只读）")
                 }
             }
             .font(.system(size: 10, weight: .medium))
