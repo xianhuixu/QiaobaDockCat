@@ -5,6 +5,8 @@ enum SpontaneousAction: CaseIterable {
     case stretch
     case yawn
     case pounceCrouch
+    case playBat
+    case huntStalk
     case noseLick
     case groomPaw
     case tailSwish
@@ -35,6 +37,11 @@ enum QiaobaActionWhispers {
             "尾巴压低……目标锁定",
             "那只鼠标，别再动了",
             "三、二、一——假装没扑"
+        ],
+        "huntStalk": [
+            "压低身子，进入潜行模式",
+            "嘘——前面有可疑的红点点",
+            "脚步轻悄悄，谁都发现不了我"
         ],
         "noseLick": [
             "鼻子有点干，舔舔",
@@ -83,23 +90,31 @@ enum QiaobaActionWhispers {
     }
 }
 
+enum BehaviorContext: Equatable {
+    case activeWalking
+    case resting
+}
+
 /// Schedules spontaneous personality moments for Qiaoba during idle strolling/resting.
-/// Uses a single low-power coalesced Timer (tolerance = 3s) and never interrupts
-/// dragging, dialogues, outings, Kimi thinking, Pomodoro focus, or transient bubbles.
+/// Uses a single low-power coalesced Timer (tolerance = 5s) and mood-aware pools so
+/// resting stays calm & ultra-low-power while active strolling stays lively.
 @MainActor
 final class CatBehaviorDirector {
     var onTriggerAction: ((SpontaneousAction, TimeInterval) -> Void)?
     var onFinishAction: (() -> Void)?
 
-    private let minInterval: TimeInterval = 24
-    private let maxInterval: TimeInterval = 46
-    private let actionDurationRange: ClosedRange<TimeInterval> = 3.4...5.4
+    private let activeIntervalRange: ClosedRange<TimeInterval> = 36 ... 64
+    private let activeDurationRange: ClosedRange<TimeInterval> = 3.6 ... 5.0
+    private let restingIntervalRange: ClosedRange<TimeInterval> = 95 ... 155
+    private let restingDurationRange: ClosedRange<TimeInterval> = 4.2 ... 5.6
 
     private var scheduleTimer: Timer?
     private var finishTimer: Timer?
+    private var context: BehaviorContext = .activeWalking
     private var isPaused = false
     private var isInterruptible = true
     private(set) var isRunningAction = false
+    private(set) var lastTriggeredAction: SpontaneousAction?
     private var lastSpontaneous: SpontaneousAction?
     private var lastPetReaction: SpontaneousAction?
     private var lastPlayAction: SpontaneousAction?
@@ -107,6 +122,14 @@ final class CatBehaviorDirector {
     func start() {
         isPaused = false
         scheduleNext()
+    }
+
+    func setContext(_ newContext: BehaviorContext) {
+        guard context != newContext else { return }
+        context = newContext
+        if !isPaused && isInterruptible && !isRunningAction {
+            scheduleNext()
+        }
     }
 
     func setInterruptible(_ interruptible: Bool) {
@@ -138,6 +161,7 @@ final class CatBehaviorDirector {
         cancelAllTimers()
         isRunningAction = true
         lastSpontaneous = action
+        lastTriggeredAction = action
         onTriggerAction?(action, duration)
         armFinishTimer(after: duration)
     }
@@ -156,12 +180,20 @@ final class CatBehaviorDirector {
         return pick
     }
 
+    private static let activeSpontaneousActions: [SpontaneousAction] = [
+        .groomPaw, .playBat, .huntStalk, .pounceCrouch, .tailSwish, .noseLick, .stretch, .yawn, .sitWatch
+    ]
+
+    private static let restingSpontaneousActions: [SpontaneousAction] = [
+        .curledSleep, .bellySunbath, .yawn, .groomPaw
+    ]
+
     private static let petFriendlyActions: [SpontaneousAction] = [
-        .happyHop, .groomPaw, .stretch, .yawn, .bellySunbath, .sitWatch
+        .happyHop, .playBat, .groomPaw, .stretch, .yawn, .bellySunbath, .sitWatch
     ]
 
     private static let playActions: [SpontaneousAction] = [
-        .pounceCrouch, .groomPaw, .stretch, .yawn, .happyHop, .curledSleep, .bellySunbath, .sitWatch
+        .playBat, .huntStalk, .pounceCrouch, .groomPaw, .stretch, .yawn, .happyHop, .curledSleep, .bellySunbath, .sitWatch
     ]
 
     private func scheduleNext() {
@@ -169,13 +201,14 @@ final class CatBehaviorDirector {
         scheduleTimer = nil
         guard !isPaused, isInterruptible, !isRunningAction else { return }
 
-        let interval = TimeInterval.random(in: minInterval...maxInterval)
+        let intervalRange = (context == .resting) ? restingIntervalRange : activeIntervalRange
+        let interval = TimeInterval.random(in: intervalRange)
         let timer = Timer(timeInterval: interval, repeats: false) { [weak self] _ in
             Task { @MainActor [weak self] in
                 self?.fireIfAllowed()
             }
         }
-        timer.tolerance = 3.0
+        timer.tolerance = 5.0
         RunLoop.main.add(timer, forMode: .common)
         scheduleTimer = timer
     }
@@ -187,12 +220,15 @@ final class CatBehaviorDirector {
             return
         }
 
-        let pool = SpontaneousAction.allCases.filter { $0 != lastSpontaneous }
-        let action = pool.randomElement() ?? .stretch
-        let duration = TimeInterval.random(in: actionDurationRange)
+        let sourcePool = (context == .resting) ? Self.restingSpontaneousActions : Self.activeSpontaneousActions
+        let pool = sourcePool.filter { $0 != lastSpontaneous }
+        let action = pool.randomElement() ?? (context == .resting ? .yawn : .stretch)
+        let durationRange = (context == .resting) ? restingDurationRange : activeDurationRange
+        let duration = TimeInterval.random(in: durationRange)
 
         isRunningAction = true
         lastSpontaneous = action
+        lastTriggeredAction = action
         onTriggerAction?(action, duration)
         armFinishTimer(after: duration)
     }
@@ -225,30 +261,48 @@ final class CatBehaviorDirector {
     }
 }
 
+/// Zero-allocation sustained-typing detector backed by a single reusable `DispatchSourceTimer`.
+/// Ignores Cmd/Ctrl shortcut chords, requires ≥3 normal keystrokes within 2.5s to activate,
+/// and never reschedules timers per keystroke during continuous typing.
 @MainActor
 final class TypingQuietMonitor {
     var onTypingActiveChanged: ((Bool) -> Void)?
     private(set) var isTypingActive = false
 
     private let quietInterval: TimeInterval
-    private var quietTimer: Timer?
+    private let activationThreshold: Int
+    private let burstWindow: TimeInterval
+    private var quietTimer: DispatchSourceTimer?
+    private var recentKeystrokes: [CFTimeInterval] = []
+    private var lastKeystrokeTime: CFTimeInterval = 0
     private var localMonitor: Any?
     private var globalMonitor: Any?
 
-    init(quietInterval: TimeInterval = 5.0) {
+    init(
+        quietInterval: TimeInterval = 10.0,
+        activationThreshold: Int = 3,
+        burstWindow: TimeInterval = 2.5
+    ) {
         self.quietInterval = quietInterval
+        self.activationThreshold = activationThreshold
+        self.burstWindow = burstWindow
     }
 
     func start() {
         guard localMonitor == nil, globalMonitor == nil else { return }
+        ensureTimer()
         localMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
-            Task { @MainActor [weak self] in
+            let mods = event.modifierFlags.intersection([.command, .control])
+            guard mods.isEmpty else { return event }
+            MainActor.assumeIsolated {
                 self?.noteKeyDown()
             }
             return event
         }
-        globalMonitor = NSEvent.addGlobalMonitorForEvents(matching: .keyDown) { [weak self] _ in
-            Task { @MainActor [weak self] in
+        globalMonitor = NSEvent.addGlobalMonitorForEvents(matching: .keyDown) { [weak self] event in
+            let mods = event.modifierFlags.intersection([.command, .control])
+            guard mods.isEmpty else { return }
+            MainActor.assumeIsolated {
                 self?.noteKeyDown()
             }
         }
@@ -263,31 +317,61 @@ final class TypingQuietMonitor {
             NSEvent.removeMonitor(globalMonitor)
             self.globalMonitor = nil
         }
-        quietTimer?.invalidate()
+        quietTimer?.setEventHandler {}
+        quietTimer?.cancel()
         quietTimer = nil
+        recentKeystrokes.removeAll()
+        lastKeystrokeTime = 0
         isTypingActive = false
     }
 
-    private func noteKeyDown() {
-        quietTimer?.invalidate()
-        let timer = Timer(timeInterval: quietInterval, repeats: false) { [weak self] _ in
-            Task { @MainActor [weak self] in
-                self?.endTypingQuiet()
+    private func ensureTimer() {
+        guard quietTimer == nil else { return }
+        let source = DispatchSource.makeTimerSource(queue: .main)
+        source.schedule(deadline: .distantFuture)
+        source.setEventHandler { [weak self] in
+            MainActor.assumeIsolated {
+                self?.checkQuietExpiry()
             }
         }
-        timer.tolerance = 0.2
-        RunLoop.main.add(timer, forMode: .common)
-        quietTimer = timer
+        quietTimer = source
+        source.resume()
+    }
 
-        guard !isTypingActive else { return }
+    private func noteKeyDown() {
+        let now = CACurrentMediaTime()
+        lastKeystrokeTime = now
+
+        if isTypingActive {
+            // Do not reschedule per keystroke; checkQuietExpiry() will extend in place once.
+            return
+        }
+
+        recentKeystrokes.removeAll { now - $0 > burstWindow }
+        recentKeystrokes.append(now)
+        guard recentKeystrokes.count >= activationThreshold else { return }
+
         isTypingActive = true
+        ensureTimer()
+        quietTimer?.schedule(deadline: .now() + quietInterval, leeway: .milliseconds(500))
         onTypingActiveChanged?(true)
     }
 
-    private func endTypingQuiet() {
-        quietTimer?.invalidate()
-        quietTimer = nil
-        guard isTypingActive else { return }
+    private func checkQuietExpiry() {
+        guard isTypingActive else {
+            quietTimer?.schedule(deadline: .distantFuture)
+            return
+        }
+
+        let elapsed = CACurrentMediaTime() - lastKeystrokeTime
+        if elapsed < quietInterval {
+            let remaining = max(0.5, quietInterval - elapsed)
+            quietTimer?.schedule(deadline: .now() + remaining, leeway: .milliseconds(500))
+            return
+        }
+
+        quietTimer?.schedule(deadline: .distantFuture)
+        recentKeystrokes.removeAll()
         isTypingActive = false
         onTypingActiveChanged?(false)
     }

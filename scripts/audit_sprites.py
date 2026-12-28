@@ -36,15 +36,25 @@ DEFAULT_FPS: Dict[str, float] = {
     "walk": 12.0,
     "idle": 8.0,
     "rest_loaf": 7.0,
-    "curled_sleep": 7.0,
+    "curled_sleep": 7.5,
+    "belly_lounge": 7.5,
     "stretch": 10.0,
     "yawn": 10.0,
     "held": 9.0,
     "groom_paw": 9.0,
     "pounce_crouch": 10.0,
+    "play_bat": 10.0,
+    "hunt_stalk": 10.0,
+    "thinking": 7.5,
+    "tail_swish": 9.0,
+    "nose_lick": 9.0,
 }
 
-LOOPING_ACTIONS = {"walk", "idle", "rest_loaf", "curled_sleep", "held", "groom_paw", "pounce_crouch"}
+LOOPING_ACTIONS = {
+    "walk", "idle", "rest_loaf", "curled_sleep", "belly_lounge",
+    "held", "groom_paw", "pounce_crouch", "play_bat", "hunt_stalk",
+    "thinking", "tail_swish", "nose_lick",
+}
 NON_GROUNDED_ACTIONS = {"held"}
 
 # Expected opaque silhouette area ratio relative to walk (=1.00) when cat is drawn
@@ -52,13 +62,19 @@ NON_GROUNDED_ACTIONS = {"held"}
 POSE_AREA_FACTORS: Dict[str, float] = {
     "walk": 1.00,
     "idle": 0.96,
-    "stretch": 1.08,
-    "yawn": 0.98,
     "rest_loaf": 0.92,
-    "curled_sleep": 0.68,
+    "curled_sleep": 0.78,
+    "belly_lounge": 0.94,
+    "stretch": 1.06,
+    "yawn": 0.98,
     "held": 0.70,
     "groom_paw": 0.94,
     "pounce_crouch": 0.92,
+    "play_bat": 0.94,
+    "hunt_stalk": 0.95,
+    "thinking": 0.98,
+    "tail_swish": 0.96,
+    "nose_lick": 0.96,
 }
 
 # Acceptance thresholds
@@ -129,7 +145,11 @@ def discover_action_dirs(sprites_dir: Path, requested_actions: Optional[Sequence
         return ordered
 
     # Canonical order first, then any extra actions alphabetically
-    canonical = ["walk", "idle", "rest_loaf", "curled_sleep", "stretch", "yawn", "held", "groom_paw", "pounce_crouch"]
+    canonical = [
+        "walk", "idle", "thinking", "rest_loaf", "curled_sleep", "belly_lounge",
+        "stretch", "yawn", "held", "groom_paw", "pounce_crouch",
+        "play_bat", "hunt_stalk", "tail_swish", "nose_lick",
+    ]
     ordered = {}
     for act in canonical:
         if act in found:

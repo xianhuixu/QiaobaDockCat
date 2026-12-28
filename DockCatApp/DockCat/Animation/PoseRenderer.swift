@@ -33,8 +33,8 @@ final class PoseRenderer: @unchecked Sendable {
     private var walkAnimationCache: SpriteAnimation?
     private let animationCache: NSCache<NSString, SpriteAnimationBox> = {
         let cache = NSCache<NSString, SpriteAnimationBox>()
-        cache.countLimit = 4
-        cache.totalCostLimit = 12 * 1024 * 1024  // 12 MB hard bitmap budget
+        cache.countLimit = 3
+        cache.totalCostLimit = 8 * 1024 * 1024  // 8 MB hard bitmap budget
         return cache
     }()
 

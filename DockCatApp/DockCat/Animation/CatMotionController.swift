@@ -16,9 +16,17 @@ final class CatMotionController {
         case cruise, decel, pause, accel
     }
 
+    enum TransitionKind {
+        case startup
+        case wakingUp
+        case windingDown
+        case general
+    }
+
     private enum ActiveMovementKind {
         case none
         case walk
+        case walkToTarget
         case outingWalkOut
         case outingWalkIn
     }
@@ -51,7 +59,17 @@ final class CatMotionController {
     private(set) var currentPerimeterEdge: ScreenPerimeterEdge = .bottom
     private var perimeterClockwise = false
     private var walkDirection: CGFloat = 1
+    private var currentFacingLeft = false
+    private var lastRestingPoseName: String?
+    private var targetWalkX: CGFloat = 0
+    private var targetWalkSpeedMultiplier: CGFloat = 1.0
+    private var targetWalkStartTime: CFTimeInterval = 0
+    private var onTargetWalkArrival: (@MainActor () -> Void)?
     private var isOccluded = false
+
+    var isWalkingToTarget: Bool {
+        activeMovementKind == .walkToTarget
+    }
 
     init(
         renderer: PoseRenderer,
@@ -112,6 +130,7 @@ final class CatMotionController {
         lastWalkTick = 0
         walkTurnPhase = .cruise
         walkTurnPhaseStart = 0
+        onTargetWalkArrival = nil
     }
 
     func stopPoseAnimation() {
@@ -162,10 +181,15 @@ final class CatMotionController {
         preserveCenterX: Bool = false,
         surfaceEdge: ScreenPerimeterEdge? = nil,
         crossFadeDuration: CFTimeInterval = CatMotionController.defaultCrossFadeDuration,
+        allowBurstRest: Bool = true,
         onFinish: (() -> Void)? = nil,
         fallback: () -> Void
     ) {
         poseAnimator.stop()
+        cancelMovementTimers()
+        activeMovementKind = .none
+        activeWalkAnimation = nil
+        onTargetWalkArrival = nil
         guard let animation = renderer.namedAnimation(name, loops: loops),
               animation.frameCount > 0 else {
             fallback()
@@ -227,7 +251,7 @@ final class CatMotionController {
             finishCallback = onFinish
         }
 
-        let restRange = burstRestRange(for: name, loops: loops)
+        let restRange = allowBurstRest ? burstRestRange(for: name, loops: loops) : nil
         poseAnimator.setOccluded(isOccluded)
         poseAnimator.start(
             animation: animation,
@@ -250,31 +274,135 @@ final class CatMotionController {
         guard loops else { return nil }
         switch animationName {
         case "rest_loaf", "curled_sleep", "belly_lounge":
-            return 4.0 ... 6.5
+            return 3.0 ... 5.0
         case "idle":
             return 3.5 ... 5.5
+        case "thinking":
+            return 2.5 ... 4.0
         default:
             return nil
+        }
+    }
+
+    // MARK: - Bottom Corner Helpers & Smooth Walk-to-Target
+
+    func nearestBottomCorner(for currentX: CGFloat) -> (x: CGFloat, isLeft: Bool) {
+        let settings = settingsProvider()
+        let space = activitySpaceProvider()
+        let range: ClosedRange<CGFloat>
+        if settings.catActivityScope == .screenEdges {
+            range = space.perimeterTravelRange(on: .bottom, catFrameSize: catWindow.catFrameSize)
+        } else {
+            range = space.walkRangeForContent(width: catWindow.catFrameSize.width, scope: settings.catActivityScope)
+        }
+        let distLeft = abs(currentX - range.lowerBound)
+        let distRight = abs(currentX - range.upperBound)
+        if distLeft <= distRight {
+            return (range.lowerBound, true)
+        }
+        return (range.upperBound, false)
+    }
+
+    func bottomAnchorPoint(x: CGFloat) -> CGPoint {
+        let settings = settingsProvider()
+        if settings.catActivityScope == .screenEdges {
+            return activitySpaceProvider().perimeterPoint(on: .bottom, coord: x, catFrameSize: catWindow.catFrameSize)
+        }
+        return clampedPointProvider(CGPoint(x: x, y: stateMachine.position.y))
+    }
+
+    /// Smoothly walks Qiaoba along the bottom edge to `targetX` with ease-in/ease-out deceleration,
+    /// using the single unified movement timer. If already within 32pt, invokes `onArrival` immediately.
+    func walkToBottomX(
+        _ targetX: CGFloat,
+        speedMultiplier: CGFloat = 1.12,
+        onArrival: @escaping @MainActor () -> Void
+    ) {
+        stopAll()
+        let settings = settingsProvider()
+        let space = activitySpaceProvider()
+        currentPerimeterEdge = .bottom
+        catWindow.setSurfaceEdge(.bottom)
+
+        let range: ClosedRange<CGFloat>
+        if settings.catActivityScope == .screenEdges {
+            range = space.perimeterTravelRange(on: .bottom, catFrameSize: catWindow.catFrameSize)
+        } else {
+            range = space.walkRangeForContent(width: catWindow.catFrameSize.width, scope: settings.catActivityScope)
+        }
+        let clampedTargetX = GeometryUtils.clamped(targetX, to: range)
+        let currentX = GeometryUtils.clamped(stateMachine.position.x, to: range)
+
+        if abs(clampedTargetX - currentX) <= 32 {
+            let finalPoint = bottomAnchorPoint(x: clampedTargetX)
+            stateMachine.updateVisiblePosition(finalPoint)
+            catWindow.setAnchor(finalPoint)
+            onArrival()
+            return
+        }
+
+        let animation = renderer.animationFrames(\.walk)
+        let sourceSize = stableWalkSourceSize()
+        walkDirection = (clampedTargetX > currentX) ? 1 : -1
+        currentFacingLeft = (walkDirection < 0)
+
+        catWindow.setImage(
+            animation.frames.first ?? renderer.firstImage(for: .dialogue),
+            cgImage: animation.cgFrames.first,
+            mirrored: currentFacingLeft,
+            sourceSize: sourceSize,
+            motionMode: CatMotionMode.none,
+            surfaceEdge: .bottom,
+            crossFadeDuration: 0.14
+        )
+        let startPoint = bottomAnchorPoint(x: currentX)
+        stateMachine.updateVisiblePosition(startPoint)
+        catWindow.show(at: startPoint)
+
+        activeWalkAnimation = animation
+        activeMovementKind = .walkToTarget
+        targetWalkX = clampedTargetX
+        targetWalkSpeedMultiplier = speedMultiplier
+        targetWalkStartTime = CACurrentMediaTime()
+        onTargetWalkArrival = onArrival
+        walkFrameIndex = 0
+        walkFrameAccumulator = 0
+        walkTurnPhase = .cruise
+        walkTurnPhaseStart = 0
+        lastWalkTick = 0
+        startUnifiedMovementTimer { [weak self] in
+            self?.advanceWalkToTarget()
         }
     }
 
     // MARK: - Unified Single-Timer Walking & Outing Locomotion
 
     func startWalk() {
+        stopAll()
         let settings = settingsProvider()
         let animation = renderer.animationFrames(\.walk)
         let sourceSize = stableWalkSourceSize()
         let isPerimeter = (settings.catActivityScope == .screenEdges)
         if !isPerimeter {
             currentPerimeterEdge = .bottom
-            walkDirection = Bool.random() ? 1 : -1
+            let range = activitySpaceProvider().walkRangeForContent(
+                width: catWindow.catFrameSize.width,
+                scope: settings.catActivityScope
+            )
+            let roomLeft = stateMachine.position.x - range.lowerBound
+            let roomRight = range.upperBound - stateMachine.position.x
+            if currentFacingLeft {
+                walkDirection = (roomLeft > 90) ? -1 : 1
+            } else {
+                walkDirection = (roomRight > 90) ? 1 : -1
+            }
+            currentFacingLeft = (walkDirection < 0)
         } else {
-            perimeterClockwise = Bool.random()
+            perimeterClockwise = currentFacingLeft
             walkDirection = perimeterStepSign(edge: currentPerimeterEdge, clockwise: perimeterClockwise)
+            currentFacingLeft = currentPerimeterEdge.spriteMirrored(clockwise: perimeterClockwise)
         }
-        let mirrored = isPerimeter
-            ? currentPerimeterEdge.spriteMirrored(clockwise: perimeterClockwise)
-            : (walkDirection < 0)
+        let mirrored = currentFacingLeft
 
         catWindow.setImage(
             animation.frames.first ?? renderer.firstImage(for: .dialogue),
@@ -302,6 +430,7 @@ final class CatMotionController {
     }
 
     func startOutingWalkOut() {
+        stopAll()
         let animation = renderer.animationFrames(\.walk)
         let sourceSize = stableWalkSourceSize()
         catWindow.setImage(
@@ -315,6 +444,7 @@ final class CatMotionController {
         let start = clampedPointProvider(stateMachine.position)
         stateMachine.updateOutingWalkPosition(start)
         walkDirection = 1
+        currentFacingLeft = false
         catWindow.show(at: start)
 
         activeWalkAnimation = animation
@@ -330,6 +460,7 @@ final class CatMotionController {
     }
 
     func startOutingWalkIn() {
+        stopAll()
         let animation = renderer.animationFrames(\.walk)
         let sourceSize = stableWalkSourceSize()
         let space = activitySpaceProvider()
@@ -347,6 +478,7 @@ final class CatMotionController {
         )
         stateMachine.updateOutingWalkPosition(start)
         walkDirection = -1
+        currentFacingLeft = true
         catWindow.show(at: start)
 
         activeWalkAnimation = animation
@@ -537,11 +669,69 @@ final class CatMotionController {
         }
 
         let mirrored = walkDirection < 0
+        currentFacingLeft = mirrored
         let point = clampedPointProvider(CGPoint(x: posX, y: stateMachine.position.y))
         stateMachine.updateLongDurationPosition(point)
         catWindow.setAnchor(point)
         catWindow.setMirrored(mirrored)
         stepWalkSpriteIfNeeded(dt: dt, mirrored: mirrored)
+    }
+
+    private func advanceWalkToTarget() {
+        guard !isOccluded, activeMovementKind == .walkToTarget else { return }
+        let now = CACurrentMediaTime()
+        let dt: Double = lastWalkTick == 0 ? adaptiveWalkTimerInterval() : min(0.08, max(0.001, now - lastWalkTick))
+        lastWalkTick = now
+
+        let baseSpeed = CGFloat(settingsProvider().walkBaseSpeed)
+        let posX = stateMachine.position.x
+        let direction: CGFloat = (targetWalkX >= posX) ? 1 : -1
+        let distance = abs(targetWalkX - posX)
+
+        if distance <= 1.5 {
+            let finalPoint = bottomAnchorPoint(x: targetWalkX)
+            stateMachine.updateVisiblePosition(finalPoint)
+            catWindow.setAnchor(finalPoint)
+            let arrival = onTargetWalkArrival
+            stopAll()
+            arrival?()
+            return
+        }
+
+        let elapsed = max(0, now - targetWalkStartTime)
+        let inT = min(1.0, elapsed / 0.35)
+        let inFactor = max(0.30, CGFloat(inT * inT * (3.0 - 2.0 * inT)))
+
+        let decelZone: CGFloat = 44
+        let outFactor: CGFloat
+        if distance < decelZone {
+            let t = min(1, max(0, distance / decelZone))
+            outFactor = max(0.22, t * t * (3 - 2 * t))
+        } else {
+            outFactor = 1.0
+        }
+
+        let step = direction * baseSpeed * targetWalkSpeedMultiplier * CGFloat(dt) * min(inFactor, outFactor)
+        var nextX = posX + step
+        let arrived = (direction > 0 && nextX >= targetWalkX) || (direction < 0 && nextX <= targetWalkX) || abs(targetWalkX - nextX) <= 1.5
+        if arrived {
+            nextX = targetWalkX
+            let finalPoint = bottomAnchorPoint(x: nextX)
+            stateMachine.updateVisiblePosition(finalPoint)
+            catWindow.setAnchor(finalPoint)
+            let arrival = onTargetWalkArrival
+            stopAll()
+            arrival?()
+            return
+        }
+
+        walkDirection = direction
+        currentFacingLeft = (direction < 0)
+        let point = bottomAnchorPoint(x: nextX)
+        stateMachine.updateVisiblePosition(point)
+        catWindow.setAnchor(point)
+        catWindow.setMirrored(currentFacingLeft)
+        stepWalkSpriteIfNeeded(dt: dt, mirrored: currentFacingLeft)
     }
 
     private func advancePerimeterWalk(now: CFTimeInterval, dt: Double) {
@@ -606,6 +796,7 @@ final class CatMotionController {
 
         coord = GeometryUtils.clamped(coord, to: range)
         let mirrored = edge.spriteMirrored(clockwise: perimeterClockwise)
+        currentFacingLeft = mirrored
         let point = space.perimeterPoint(on: edge, coord: coord, catFrameSize: catWindow.catFrameSize)
         stateMachine.updateLongDurationPosition(point)
         catWindow.setAnchor(point)
@@ -648,6 +839,7 @@ final class CatMotionController {
         let animation = renderer.animationFrames(\.walk)
         let sourceSize = stableWalkSourceSize()
         let mirrored = nextEdge.spriteMirrored(clockwise: perimeterClockwise)
+        currentFacingLeft = mirrored
         catWindow.setImage(
             animation.frames.first ?? renderer.firstImage(for: .dialogue),
             cgImage: animation.cgFrames.first,
@@ -798,34 +990,35 @@ final class CatMotionController {
         (settingsProvider().catActivityScope == .screenEdges) ? currentPerimeterEdge : .bottom
     }
 
-    func playTransitionPose(surfaceEdge: ScreenPerimeterEdge) {
-        let mirrored = Bool.random()
-        let clipName = ["stretch", "yawn", "pounce_crouch", "groom_paw"].randomElement() ?? "stretch"
-        let mode: CatMotionMode = (clipName == "pounce_crouch") ? .pounceWiggle : .none
-        let loops = (clipName == "groom_paw" || clipName == "pounce_crouch")
-        playPoseAnimation(clipName, mirrored: mirrored, loops: loops, motionMode: mode, preserveCenterX: !surfaceEdge.isVertical, surfaceEdge: surfaceEdge) {
+    func playTransitionPose(surfaceEdge: ScreenPerimeterEdge, kind: TransitionKind = .general) {
+        let mirrored = currentFacingLeft
+        let pool: [String]
+        switch kind {
+        case .startup, .wakingUp:
+            pool = ["stretch", "yawn"]
+        case .windingDown:
+            pool = ["yawn", "groom_paw", "idle"]
+        case .general:
+            pool = ["stretch", "yawn", "groom_paw", "play_bat", "tail_swish"]
+        }
+        let clipName = pool.randomElement() ?? "stretch"
+        let loops = (clipName != "stretch" && clipName != "yawn")
+        playPoseAnimation(clipName, mirrored: mirrored, loops: loops, motionMode: CatMotionMode.none, preserveCenterX: !surfaceEdge.isVertical, surfaceEdge: surfaceEdge, crossFadeDuration: 0.14) {
             let pose = renderer.randomPose(for: .transition, fallback: .dialogue)
-            catWindow.setImage(pose.image, mirrored: pose.mirrored, motionMode: CatMotionMode.none, preserveCenterX: !surfaceEdge.isVertical, surfaceEdge: surfaceEdge)
+            catWindow.setImage(pose.image, mirrored: mirrored, motionMode: CatMotionMode.none, preserveCenterX: !surfaceEdge.isVertical, surfaceEdge: surfaceEdge)
         }
     }
 
-    func playRestingPose(surfaceEdge: ScreenPerimeterEdge) {
-        let mirrored = Bool.random()
-        let roll = Double.random(in: 0..<1)
-        if roll < 0.25 {
-            playPoseAnimation("belly_lounge", mirrored: mirrored, loops: true, motionMode: CatMotionMode.none, preserveCenterX: !surfaceEdge.isVertical, surfaceEdge: surfaceEdge) {
-                if let spluff = renderer.namedImage(for: .resting, filenamePrefix: "spluff") {
-                    catWindow.setImage(spluff, mirrored: mirrored, motionMode: .bellyLounge, preserveCenterX: !surfaceEdge.isVertical, surfaceEdge: surfaceEdge)
-                }
-            }
-        } else if roll < 0.58 {
-            playPoseAnimation("curled_sleep", mirrored: mirrored, loops: true, motionMode: CatMotionMode.none, preserveCenterX: !surfaceEdge.isVertical, surfaceEdge: surfaceEdge) {
-                playPoseAnimation("rest_loaf", mirrored: mirrored, loops: true, motionMode: nil, preserveCenterX: !surfaceEdge.isVertical, surfaceEdge: surfaceEdge) {}
-            }
-        } else {
-            playPoseAnimation("rest_loaf", mirrored: mirrored, loops: true, motionMode: nil, preserveCenterX: !surfaceEdge.isVertical, surfaceEdge: surfaceEdge) {
-                let pose = renderer.randomPose(for: .resting, fallback: .dialogue)
-                catWindow.setImage(pose.image, mirrored: pose.mirrored, motionMode: .sleepBreathing, preserveCenterX: !surfaceEdge.isVertical, surfaceEdge: surfaceEdge)
+    func playRestingPose(surfaceEdge: ScreenPerimeterEdge, preferredFacingLeft: Bool? = nil, quietOnly: Bool = false) {
+        let mirrored = preferredFacingLeft ?? currentFacingLeft
+        currentFacingLeft = mirrored
+        let basePool = quietOnly ? ["curled_sleep", "rest_loaf"] : ["curled_sleep", "rest_loaf", "belly_lounge"]
+        let candidates = basePool.filter { $0 != lastRestingPoseName }
+        let chosen = candidates.randomElement() ?? basePool[0]
+        lastRestingPoseName = chosen
+        playPoseAnimation(chosen, mirrored: mirrored, loops: true, motionMode: CatMotionMode.none, preserveCenterX: !surfaceEdge.isVertical, surfaceEdge: surfaceEdge, crossFadeDuration: 0.16) {
+            if let fallback = renderer.namedImage(for: .resting, filenamePrefix: chosen == "belly_lounge" ? "spluff" : "loaf") {
+                catWindow.setImage(fallback, mirrored: mirrored, motionMode: chosen == "belly_lounge" ? .bellyLounge : .sleepBreathing, preserveCenterX: !surfaceEdge.isVertical, surfaceEdge: surfaceEdge)
             }
         }
     }
@@ -840,9 +1033,10 @@ final class CatMotionController {
 
     func playIdlePose() {
         setPerimeterEdge(.bottom)
-        playPoseAnimation("idle", mirrored: Bool.random(), loops: true, motionMode: nil, surfaceEdge: .bottom) {
+        let mirrored = currentFacingLeft
+        playPoseAnimation("idle", mirrored: mirrored, loops: true, motionMode: nil, surfaceEdge: .bottom) {
             let pose = renderer.randomPose(for: .dialogue)
-            catWindow.setImage(pose.image, mirrored: pose.mirrored, motionMode: .breathing, surfaceEdge: .bottom)
+            catWindow.setImage(pose.image, mirrored: mirrored, motionMode: .breathing, surfaceEdge: .bottom)
         }
     }
 
@@ -852,7 +1046,7 @@ final class CatMotionController {
         stopAll()
         let activeEdge = activeSurfaceEdge()
         let oldCenterX = stateMachine.position.x + catWindow.catFrameSize.width / 2
-        let mirrored = Bool.random()
+        let mirrored = currentFacingLeft
         let preserveX = !activeEdge.isVertical
 
         let whisperKey: String
@@ -877,9 +1071,21 @@ final class CatMotionController {
                 playPoseAnimation("idle", mirrored: mirrored, loops: true, motionMode: .pounceWiggle, preserveCenterX: preserveX, surfaceEdge: activeEdge) {}
             }
             catWindow.emitReactionSymbol("🐾", color: .systemOrange)
+        case .playBat:
+            whisperKey = "playPaw"
+            playPoseAnimation("play_bat", mirrored: mirrored, loops: true, motionMode: CatMotionMode.none, preserveCenterX: preserveX, surfaceEdge: activeEdge) {
+                playPoseAnimation("idle", mirrored: mirrored, loops: true, motionMode: .purrPulse, preserveCenterX: preserveX, surfaceEdge: activeEdge) {}
+            }
+            catWindow.emitReactionSymbol("🐾", color: .systemOrange)
+        case .huntStalk:
+            whisperKey = "huntStalk"
+            playPoseAnimation("hunt_stalk", mirrored: mirrored, loops: true, motionMode: CatMotionMode.none, preserveCenterX: preserveX, surfaceEdge: activeEdge) {
+                playPoseAnimation("pounce_crouch", mirrored: mirrored, loops: true, motionMode: .pounceWiggle, preserveCenterX: preserveX, surfaceEdge: activeEdge) {}
+            }
+            catWindow.emitReactionSymbol("🐾", color: .systemGreen)
         case .noseLick:
             whisperKey = "noseLick"
-            playPoseAnimation("nose_lick", mirrored: mirrored, loops: true, motionMode: .breathing, preserveCenterX: preserveX, surfaceEdge: activeEdge) {
+            playPoseAnimation("nose_lick", mirrored: mirrored, loops: true, motionMode: CatMotionMode.none, preserveCenterX: preserveX, surfaceEdge: activeEdge) {
                 playPoseAnimation("yawn", mirrored: mirrored, loops: false, motionMode: CatMotionMode.none, preserveCenterX: preserveX, surfaceEdge: activeEdge) {}
             }
             catWindow.emitReactionSymbol("♪", color: .systemMint)
@@ -904,13 +1110,13 @@ final class CatMotionController {
             catWindow.emitReactionSymbol("♪", color: .systemCyan)
         case .curledSleep:
             whisperKey = "sleepy"
-            playPoseAnimation("curled_sleep", mirrored: mirrored, loops: true, motionMode: CatMotionMode.none, preserveCenterX: preserveX, surfaceEdge: activeEdge) {
-                playPoseAnimation("rest_loaf", mirrored: mirrored, loops: true, motionMode: nil, preserveCenterX: preserveX, surfaceEdge: activeEdge) {}
+            playPoseAnimation("curled_sleep", mirrored: mirrored, loops: true, motionMode: CatMotionMode.none, preserveCenterX: preserveX, surfaceEdge: activeEdge, allowBurstRest: false) {
+                playPoseAnimation("rest_loaf", mirrored: mirrored, loops: true, motionMode: nil, preserveCenterX: preserveX, surfaceEdge: activeEdge, allowBurstRest: false) {}
             }
             catWindow.emitReactionSymbol("Zzz", color: .systemIndigo)
         case .bellySunbath:
             whisperKey = "sleepy"
-            playPoseAnimation("belly_lounge", mirrored: mirrored, loops: true, motionMode: CatMotionMode.none, preserveCenterX: preserveX, surfaceEdge: activeEdge) {
+            playPoseAnimation("belly_lounge", mirrored: mirrored, loops: true, motionMode: CatMotionMode.none, preserveCenterX: preserveX, surfaceEdge: activeEdge, allowBurstRest: false) {
                 if let spluff = renderer.namedImage(for: .resting, filenamePrefix: "spluff") {
                     stopPoseAnimation()
                     catWindow.setImage(spluff, mirrored: mirrored, motionMode: .bellyLounge, preserveCenterX: preserveX, surfaceEdge: activeEdge)

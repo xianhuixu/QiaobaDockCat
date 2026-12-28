@@ -64,12 +64,18 @@ ACTIONS: Dict[str, ActionConfig] = {
     "walk":          ActionConfig(True,  True,  14, 12.0, 0.65, 2.4),
     "idle":          ActionConfig(True,  True,  16,  8.0, 1.50, 8.0),
     "rest_loaf":     ActionConfig(True,  True,  12,  7.0, 1.20, 4.0),
-    "curled_sleep":  ActionConfig(True,  True,  12,  7.0, 1.20, 4.0),
+    "curled_sleep":  ActionConfig(True,  True,  14,  7.5, 1.40, 4.5),
+    "belly_lounge":  ActionConfig(True,  True,  14,  7.5, 1.20, 4.0),
     "stretch":       ActionConfig(False, True,  18, 10.0),
     "yawn":          ActionConfig(False, True,  18, 10.0),
     "held":          ActionConfig(True, False,  14,  9.0, 0.80, 3.0),
     "groom_paw":     ActionConfig(True,  True,  14,  9.0, 1.00, 3.5),
     "pounce_crouch": ActionConfig(True,  True,  14, 10.0, 0.80, 3.0),
+    "play_bat":      ActionConfig(True,  True,  14, 10.0, 0.90, 3.5),
+    "hunt_stalk":    ActionConfig(True,  True,  14, 10.0, 0.90, 3.5),
+    "thinking":      ActionConfig(True,  True,  14,  7.5, 1.20, 4.0),
+    "tail_swish":    ActionConfig(True,  True,  14,  9.0, 1.00, 3.5),
+    "nose_lick":     ActionConfig(True,  True,  14,  9.0, 1.00, 3.5),
 }
 
 # Canonical display reference ratios
@@ -83,12 +89,18 @@ POSE_AREA_FACTORS: Dict[str, float] = {
     "walk": 1.00,
     "idle": 0.96,
     "rest_loaf": 0.92,
-    "curled_sleep": 0.68,
-    "stretch": 1.08,
+    "curled_sleep": 0.78,
+    "belly_lounge": 0.94,
+    "stretch": 1.06,
     "yawn": 0.98,
     "held": 0.70,
     "groom_paw": 0.94,
     "pounce_crouch": 0.92,
+    "play_bat": 0.94,
+    "hunt_stalk": 0.95,
+    "thinking": 0.98,
+    "tail_swish": 0.96,
+    "nose_lick": 0.96,
 }
 
 DEPRECATED_ACTIONS = ("happy_bop",)

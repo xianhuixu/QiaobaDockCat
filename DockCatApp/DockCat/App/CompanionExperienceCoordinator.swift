@@ -266,7 +266,7 @@ final class CompanionExperienceCoordinator {
         if thinking {
             guard !state.isOuting, state != .dragged else { return }
             context.motionController().stopAll()
-            context.motionController().playPoseAnimation("thinking", mirrored: false, loops: true) {
+            context.motionController().playPoseAnimation("thinking", mirrored: false, loops: true, allowBurstRest: false) {
                 context.catWindow().setImage(
                     context.renderer().namedImage(for: .dialogue, filenamePrefix: "book_think"),
                     mirrored: false

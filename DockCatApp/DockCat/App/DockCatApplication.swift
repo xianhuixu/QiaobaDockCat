@@ -15,7 +15,8 @@ final class DockCatApplication: NSObject, NSApplicationDelegate {
     private let menuCoordinator = AppMenuCoordinator()
     private let behaviorDirector = CatBehaviorDirector()
     private let typingQuietMonitor = TypingQuietMonitor()
-    private var lastSleepCornerIsLeft: Bool?
+    private var isRetreatedForTyping = false
+    private var lastTransitionFromState: CatState?
     private var nextActionShouldWhisper = false
 
     private var settings: AppSettings = .defaults
@@ -149,7 +150,9 @@ final class DockCatApplication: NSObject, NSApplicationDelegate {
                 fallback: AppSettings.defaults.restDurationMinimum ... AppSettings.defaults.restDurationMaximum
             )
         )
-        stateMachine.onTransition = { [weak self] _, newState in
+        stateMachine.onTransition = { [weak self] oldState, newState in
+            self?.lastTransitionFromState = oldState
+            self?.isRetreatedForTyping = false
             self?.stateScheduler.cancel()
             self?.motionController?.stopAll()
             self?.stateEndDate = nil
@@ -281,6 +284,7 @@ final class DockCatApplication: NSObject, NSApplicationDelegate {
         }
         interactionController.onBeginDrag = { [weak self] in
             guard let self else { return }
+            self.isRetreatedForTyping = false
             self.companionCoordinator.dismissTransientBubbleForUserAction()
             self.companionCoordinator.hideQuickHub()
             if self.catWindow.surfaceEdge != .bottom {
@@ -509,7 +513,15 @@ final class DockCatApplication: NSObject, NSApplicationDelegate {
             catWindow.hideBubble()
             iconController.showEmptyIcon()
             let activeEdge = motionController.activeSurfaceEdge()
-            motionController.playTransitionPose(surfaceEdge: activeEdge)
+            let kind: CatMotionController.TransitionKind
+            if shouldUseStartPositionForNextTransition {
+                kind = .startup
+            } else if lastTransitionFromState == .resting {
+                kind = .wakingUp
+            } else {
+                kind = .general
+            }
+            motionController.playTransitionPose(surfaceEdge: activeEdge, kind: kind)
             let point: CGPoint
             if shouldUseStartPositionForNextTransition {
                 motionController.setPerimeterEdge(.bottom)
@@ -529,9 +541,31 @@ final class DockCatApplication: NSObject, NSApplicationDelegate {
         case .resting:
             catWindow.hideBubble()
             iconController.showEmptyIcon()
-            motionController.setPerimeterEdge(.bottom)
-            motionController.playRestingPose(surfaceEdge: .bottom)
-            placeAtSleepCorner()
+            if settings.catActivityScope == .screenEdges && motionController.currentPerimeterEdge != .bottom {
+                let edge = motionController.currentPerimeterEdge
+                renderer.clearVolatileCaches()
+                motionController.playRestingPose(surfaceEdge: edge, preferredFacingLeft: nil, quietOnly: typingQuietMonitor.isTypingActive)
+                let point = motionController.anchorPointForCurrentEdge(stateMachine.position)
+                stateMachine.updateVisiblePosition(point)
+                catWindow.show(at: point)
+            } else {
+                let corner = motionController.nearestBottomCorner(for: stateMachine.position.x)
+                motionController.walkToBottomX(corner.x, speedMultiplier: 0.92) { [weak self] in
+                    guard let self,
+                          self.stateMachine.state == .resting,
+                          !self.companionCoordinator.isBusyWithCompanionFocus else { return }
+                    self.renderer.clearVolatileCaches()
+                    self.motionController.playRestingPose(
+                        surfaceEdge: .bottom,
+                        preferredFacingLeft: !corner.isLeft,
+                        quietOnly: self.typingQuietMonitor.isTypingActive
+                    )
+                    let settled = self.motionController.bottomAnchorPoint(x: self.stateMachine.position.x)
+                    self.stateMachine.updateVisiblePosition(settled)
+                    self.catWindow.show(at: settled)
+                    self.syncBehaviorDirectorGate()
+                }
+            }
 
         case .dragged:
             catWindow.hideBubble()
@@ -592,7 +626,20 @@ final class DockCatApplication: NSObject, NSApplicationDelegate {
                 self.syncBehaviorDirectorGate()
                 return
             }
-            self.applyState(state)
+            if state == .resting {
+                let activeEdge = self.motionController.activeSurfaceEdge()
+                self.motionController.playRestingPose(
+                    surfaceEdge: activeEdge,
+                    preferredFacingLeft: nil,
+                    quietOnly: self.typingQuietMonitor.isTypingActive
+                )
+            } else {
+                if self.companionCoordinator.transientBubbleKind == nil {
+                    self.catWindow.hideBubble()
+                }
+                self.motionController.startWalk()
+            }
+            self.syncBehaviorDirectorGate()
         }
         behaviorDirector.start()
         syncBehaviorDirectorGate()
@@ -600,20 +647,20 @@ final class DockCatApplication: NSObject, NSApplicationDelegate {
 
     private func syncBehaviorDirectorGate() {
         let state = stateMachine.state
+        behaviorDirector.setContext(state == .resting ? .resting : .activeWalking)
         let allow = (state == .walking || state == .resting)
             && !companionCoordinator.isBusyWithCompanionFocus
             && !typingQuietMonitor.isTypingActive
+            && !isRetreatedForTyping
+            && !motionController.isWalkingToTarget
         behaviorDirector.setInterruptible(allow)
     }
 
     private func executeSpontaneousAction(_ action: SpontaneousAction, duration: TimeInterval, showWhisper: Bool) {
         let state = stateMachine.state
         guard !state.isOuting, state != .dragged else { return }
+        isRetreatedForTyping = false
         let result = motionController.playSpontaneousAction(action)
-        if action == .curledSleep || action == .bellySunbath {
-            motionController.setPerimeterEdge(.bottom)
-            placeAtSleepCorner()
-        }
         if showWhisper, result.activeEdge == .bottom, let line = QiaobaActionWhispers.randomLine(for: result.whisperKey) {
             companionCoordinator.showActionWhisper(line, duration: duration)
         }
@@ -624,40 +671,80 @@ final class DockCatApplication: NSObject, NSApplicationDelegate {
             self?.typingQuietMonitor.isTypingActive ?? false
         }
         typingQuietMonitor.onTypingActiveChanged = { [weak self] active in
-            guard let self else { return }
-            if active, companionCoordinator.transientBubbleKind == nil {
-                catWindow.hideBubble()
-            }
-            syncBehaviorDirectorGate()
+            self?.handleTypingActiveChanged(active)
         }
         typingQuietMonitor.start()
     }
 
-    private func placeAtSleepCorner() {
-        let space = activitySpace
-        let frameSize = catWindow.catFrameSize
-        let range = space.perimeterTravelRange(on: .bottom, catFrameSize: frameSize)
-        let leftX = range.lowerBound
-        let rightX = range.upperBound
-        let currentX = stateMachine.position.x
+    private func handleTypingActiveChanged(_ active: Bool) {
+        if active {
+            if companionCoordinator.transientBubbleKind == nil {
+                catWindow.hideBubble()
+            }
+            syncBehaviorDirectorGate()
+            let state = stateMachine.state
+            guard state == .walking || state == .resting || state == .transitioning,
+                  !companionCoordinator.isBusyWithCompanionFocus else { return }
 
-        let chosenX: CGFloat
-        if abs(currentX - leftX) < 24 {
-            chosenX = leftX
-            lastSleepCornerIsLeft = true
-        } else if abs(currentX - rightX) < 24 {
-            chosenX = rightX
-            lastSleepCornerIsLeft = false
+            if settings.catActivityScope == .screenEdges && motionController.currentPerimeterEdge != .bottom {
+                isRetreatedForTyping = true
+                stateScheduler.cancel()
+                stateEndDate = nil
+                let edge = motionController.currentPerimeterEdge
+                if state != .resting {
+                    motionController.stopAll()
+                    motionController.playRestingPose(surfaceEdge: edge, preferredFacingLeft: nil, quietOnly: true)
+                }
+                syncBehaviorDirectorGate()
+                return
+            }
+
+            let corner = motionController.nearestBottomCorner(for: stateMachine.position.x)
+            if state == .resting && !motionController.isWalkingToTarget && abs(stateMachine.position.x - corner.x) <= 36 {
+                // Already resting peacefully in the corner — keep sleeping with zero wakeups.
+                return
+            }
+
+            isRetreatedForTyping = true
+            stateScheduler.cancel()
+            stateEndDate = nil
+            behaviorDirector.setInterruptible(false)
+            motionController.walkToBottomX(corner.x, speedMultiplier: 1.12) { [weak self] in
+                guard let self,
+                      self.isRetreatedForTyping,
+                      !self.stateMachine.state.isOuting,
+                      self.stateMachine.state != .dragged,
+                      !self.companionCoordinator.isBusyWithCompanionFocus else { return }
+                self.renderer.clearVolatileCaches()
+                self.motionController.playRestingPose(
+                    surfaceEdge: .bottom,
+                    preferredFacingLeft: !corner.isLeft,
+                    quietOnly: true
+                )
+                let settled = self.motionController.bottomAnchorPoint(x: self.stateMachine.position.x)
+                self.stateMachine.updateVisiblePosition(settled)
+                self.catWindow.show(at: settled)
+                if !self.typingQuietMonitor.isTypingActive {
+                    self.isRetreatedForTyping = false
+                    self.stateMachine.resumeRestingInPlace(duration: TimeInterval.random(in: 50...90))
+                }
+                self.syncBehaviorDirectorGate()
+            }
         } else {
-            let useLeft = lastSleepCornerIsLeft.map { !$0 } ?? Bool.random()
-            lastSleepCornerIsLeft = useLeft
-            chosenX = useLeft ? leftX : rightX
+            if isRetreatedForTyping {
+                if motionController.isWalkingToTarget {
+                    // Let the in-progress retreat walk finish; arrival handler will transition cleanly.
+                    return
+                }
+                isRetreatedForTyping = false
+                if !stateMachine.state.isOuting
+                    && stateMachine.state != .dragged
+                    && !companionCoordinator.isBusyWithCompanionFocus {
+                    stateMachine.resumeRestingInPlace(duration: TimeInterval.random(in: 50...90))
+                }
+            }
+            syncBehaviorDirectorGate()
         }
-
-        let point = space.perimeterPoint(on: .bottom, coord: chosenX, catFrameSize: frameSize)
-        stateMachine.updateVisiblePosition(point)
-        catWindow.setAnchor(point)
-        catWindow.show(at: point)
     }
 
     private func toggleScreenEdgesMode() {
@@ -702,6 +789,7 @@ final class DockCatApplication: NSObject, NSApplicationDelegate {
     private func playRandomAction() {
         let state = stateMachine.state
         guard !state.isOuting, state != .dragged, !companionCoordinator.isBusyWithCompanionFocus else { return }
+        isRetreatedForTyping = false
         companionCoordinator.hideQuickHub()
         nextActionShouldWhisper = true
         behaviorDirector.triggerManualAction(behaviorDirector.randomPlayAction(), duration: 4.4)
@@ -710,6 +798,7 @@ final class DockCatApplication: NSObject, NSApplicationDelegate {
     private func petCat() {
         let state = stateMachine.state
         guard !state.isOuting, state != .dragged else { return }
+        isRetreatedForTyping = false
         companionCoordinator.hideQuickHub()
         catWindow.emitReactionSymbol("♡", color: .systemPink)
         guard !companionCoordinator.isBusyWithCompanionFocus else {
@@ -721,6 +810,7 @@ final class DockCatApplication: NSObject, NSApplicationDelegate {
     }
 
     private func beginOutingFlow() {
+        isRetreatedForTyping = false
         companionCoordinator.dismissTransientBubbleForUserAction()
         stateMachine.beginOutingPrompt()
     }

@@ -56,8 +56,23 @@
       ]
     },
     "thinking": {
-      "fps": 7.0,
-      "frames": []
+      "fps": 7.5,
+      "frames": [
+        "animations/thinking/thinking_01.png",
+        "animations/thinking/thinking_02.png",
+        "animations/thinking/thinking_03.png",
+        "animations/thinking/thinking_04.png",
+        "animations/thinking/thinking_05.png",
+        "animations/thinking/thinking_06.png",
+        "animations/thinking/thinking_07.png",
+        "animations/thinking/thinking_08.png",
+        "animations/thinking/thinking_09.png",
+        "animations/thinking/thinking_10.png",
+        "animations/thinking/thinking_11.png",
+        "animations/thinking/thinking_12.png",
+        "animations/thinking/thinking_13.png",
+        "animations/thinking/thinking_14.png"
+      ]
     },
     "rest_loaf": {
       "fps": 7.0,
@@ -161,8 +176,23 @@
       ]
     },
     "nose_lick": {
-      "fps": 8.0,
-      "frames": []
+      "fps": 9.0,
+      "frames": [
+        "animations/nose_lick/nose_lick_01.png",
+        "animations/nose_lick/nose_lick_02.png",
+        "animations/nose_lick/nose_lick_03.png",
+        "animations/nose_lick/nose_lick_04.png",
+        "animations/nose_lick/nose_lick_05.png",
+        "animations/nose_lick/nose_lick_06.png",
+        "animations/nose_lick/nose_lick_07.png",
+        "animations/nose_lick/nose_lick_08.png",
+        "animations/nose_lick/nose_lick_09.png",
+        "animations/nose_lick/nose_lick_10.png",
+        "animations/nose_lick/nose_lick_11.png",
+        "animations/nose_lick/nose_lick_12.png",
+        "animations/nose_lick/nose_lick_13.png",
+        "animations/nose_lick/nose_lick_14.png"
+      ]
     },
     "groom_paw": {
       "fps": 9.0,
@@ -184,16 +214,99 @@
       ]
     },
     "belly_lounge": {
-      "fps": 6.5,
-      "frames": []
+      "fps": 7.5,
+      "frames": [
+        "animations/belly_lounge/belly_lounge_01.png",
+        "animations/belly_lounge/belly_lounge_02.png",
+        "animations/belly_lounge/belly_lounge_03.png",
+        "animations/belly_lounge/belly_lounge_04.png",
+        "animations/belly_lounge/belly_lounge_05.png",
+        "animations/belly_lounge/belly_lounge_06.png",
+        "animations/belly_lounge/belly_lounge_07.png",
+        "animations/belly_lounge/belly_lounge_08.png",
+        "animations/belly_lounge/belly_lounge_09.png",
+        "animations/belly_lounge/belly_lounge_10.png",
+        "animations/belly_lounge/belly_lounge_11.png",
+        "animations/belly_lounge/belly_lounge_12.png",
+        "animations/belly_lounge/belly_lounge_13.png",
+        "animations/belly_lounge/belly_lounge_14.png"
+      ]
     },
     "tail_swish": {
-      "fps": 8.0,
-      "frames": []
+      "fps": 9.0,
+      "frames": [
+        "animations/tail_swish/tail_swish_01.png",
+        "animations/tail_swish/tail_swish_02.png",
+        "animations/tail_swish/tail_swish_03.png",
+        "animations/tail_swish/tail_swish_04.png",
+        "animations/tail_swish/tail_swish_05.png",
+        "animations/tail_swish/tail_swish_06.png",
+        "animations/tail_swish/tail_swish_07.png",
+        "animations/tail_swish/tail_swish_08.png",
+        "animations/tail_swish/tail_swish_09.png",
+        "animations/tail_swish/tail_swish_10.png",
+        "animations/tail_swish/tail_swish_11.png",
+        "animations/tail_swish/tail_swish_12.png",
+        "animations/tail_swish/tail_swish_13.png",
+        "animations/tail_swish/tail_swish_14.png"
+      ]
     },
     "curled_sleep": {
-      "fps": 6.0,
-      "frames": []
+      "fps": 7.5,
+      "frames": [
+        "animations/curled_sleep/curled_sleep_01.png",
+        "animations/curled_sleep/curled_sleep_02.png",
+        "animations/curled_sleep/curled_sleep_03.png",
+        "animations/curled_sleep/curled_sleep_04.png",
+        "animations/curled_sleep/curled_sleep_05.png",
+        "animations/curled_sleep/curled_sleep_06.png",
+        "animations/curled_sleep/curled_sleep_07.png",
+        "animations/curled_sleep/curled_sleep_08.png",
+        "animations/curled_sleep/curled_sleep_09.png",
+        "animations/curled_sleep/curled_sleep_10.png",
+        "animations/curled_sleep/curled_sleep_11.png",
+        "animations/curled_sleep/curled_sleep_12.png",
+        "animations/curled_sleep/curled_sleep_13.png",
+        "animations/curled_sleep/curled_sleep_14.png"
+      ]
+    },
+    "play_bat": {
+      "fps": 10.0,
+      "frames": [
+        "animations/play_bat/play_bat_01.png",
+        "animations/play_bat/play_bat_02.png",
+        "animations/play_bat/play_bat_03.png",
+        "animations/play_bat/play_bat_04.png",
+        "animations/play_bat/play_bat_05.png",
+        "animations/play_bat/play_bat_06.png",
+        "animations/play_bat/play_bat_07.png",
+        "animations/play_bat/play_bat_08.png",
+        "animations/play_bat/play_bat_09.png",
+        "animations/play_bat/play_bat_10.png",
+        "animations/play_bat/play_bat_11.png",
+        "animations/play_bat/play_bat_12.png",
+        "animations/play_bat/play_bat_13.png",
+        "animations/play_bat/play_bat_14.png"
+      ]
+    },
+    "hunt_stalk": {
+      "fps": 10.0,
+      "frames": [
+        "animations/hunt_stalk/hunt_stalk_01.png",
+        "animations/hunt_stalk/hunt_stalk_02.png",
+        "animations/hunt_stalk/hunt_stalk_03.png",
+        "animations/hunt_stalk/hunt_stalk_04.png",
+        "animations/hunt_stalk/hunt_stalk_05.png",
+        "animations/hunt_stalk/hunt_stalk_06.png",
+        "animations/hunt_stalk/hunt_stalk_07.png",
+        "animations/hunt_stalk/hunt_stalk_08.png",
+        "animations/hunt_stalk/hunt_stalk_09.png",
+        "animations/hunt_stalk/hunt_stalk_10.png",
+        "animations/hunt_stalk/hunt_stalk_11.png",
+        "animations/hunt_stalk/hunt_stalk_12.png",
+        "animations/hunt_stalk/hunt_stalk_13.png",
+        "animations/hunt_stalk/hunt_stalk_14.png"
+      ]
     }
   },
   "app_icons": {

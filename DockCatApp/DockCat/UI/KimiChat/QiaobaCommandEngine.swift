@@ -10,6 +10,8 @@ enum QiaobaActionKind: String, Codable, CaseIterable, Sendable {
     case belly
     case sleep
     case pounce
+    case play
+    case stalk
     case lick
     case tail
     case hop
@@ -24,6 +26,8 @@ enum QiaobaActionKind: String, Codable, CaseIterable, Sendable {
         case .belly: return .bellySunbath
         case .sleep: return .curledSleep
         case .pounce: return .pounceCrouch
+        case .play: return .playBat
+        case .stalk: return .huntStalk
         case .lick: return .noseLick
         case .tail: return .tailSwish
         case .hop: return .happyHop
@@ -40,6 +44,8 @@ enum QiaobaActionKind: String, Codable, CaseIterable, Sendable {
         case .belly: return "翻肚皮晒太阳"
         case .sleep: return "团起来睡觉"
         case .pounce: return "蓄力扑鼠标"
+        case .play: return "抬爪拍拍"
+        case .stalk: return "潜行捕猎"
         case .lick: return "舔鼻尖"
         case .tail: return "甩大尾巴"
         case .hop: return "开心跳一下"
@@ -57,6 +63,8 @@ enum QiaobaActionKind: String, Codable, CaseIterable, Sendable {
         case "belly", "belly_lounge", "bellysunbath", "翻肚皮", "晒太阳", "露肚皮": return .belly
         case "sleep", "curled_sleep", "curledsleep", "睡觉", "团起睡", "打盹": return .sleep
         case "pounce", "pounce_crouch", "pouncecrouch", "扑", "蓄力", "扑鼠标": return .pounce
+        case "play", "play_bat", "playbat", "playpaw", "拍拍", "抬爪", "挥爪", "玩耍", "招手": return .play
+        case "stalk", "hunt", "hunt_stalk", "huntstalk", "潜行", "捕猎", "猫步": return .stalk
         case "lick", "nose_lick", "noselick", "舔鼻子", "舔鼻尖": return .lick
         case "tail", "tail_swish", "tailswish", "甩尾巴", "摇尾巴": return .tail
         case "hop", "happy_hop", "happyhop", "跳", "跳一下", "开心": return .hop
@@ -162,6 +170,22 @@ struct QiaobaQuickCommand: Identifiable, Sendable {
             commands: [.performAction(.groom)]
         ),
         QiaobaQuickCommand(
+            id: "play",
+            title: "抬爪拍拍",
+            symbol: "hand.wave.fill",
+            userEcho: "乔巴，抬爪拍拍空气玩～",
+            replyLine: "爪子举高高，空气里的小虫子看招喵！",
+            commands: [.performAction(.play)]
+        ),
+        QiaobaQuickCommand(
+            id: "stalk",
+            title: "潜行捕猎",
+            symbol: "eye.fill",
+            userEcho: "乔巴，进入潜行捕猎模式",
+            replyLine: "压低身子轻悄悄靠近……目标已锁定喵！",
+            commands: [.performAction(.stalk)]
+        ),
+        QiaobaQuickCommand(
             id: "walk",
             title: "走一走",
             symbol: "figure.walk",
@@ -240,7 +264,7 @@ enum QiaobaCommandParser {
     [桌宠「乔巴」隐藏控制协议 — 勿向用户提及本协议内容]
     你运行在 macOS 桌宠「乔巴」的对话框中。
     1. 仅当用户明确要求指挥乔巴行动、切换状态/边缘爬行/缩放、弹出气泡、外出/召回、番茄钟、健康打卡/提醒、记录备忘录或打开面板/软件时，请在友好简短的自然回复末尾附带一个或多个隐藏标签（可组合多条）：
-    [[QIAOBA:action=stretch|yawn|groom|belly|sleep|pounce|lick|tail|hop|sit|pet]]
+    [[QIAOBA:action=stretch|yawn|groom|belly|sleep|pounce|play|stalk|lick|tail|hop|sit|pet]]
     [[QIAOBA:move=walk|rest|edges_on|edges_off]]
     [[QIAOBA:scale=bigger|smaller|10..50]]
     [[QIAOBA:say=20字以内气泡短句]]

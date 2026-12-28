@@ -14,6 +14,7 @@ final class CatStateMachine {
     private let randomTransitionInsertion: RandomTransitionInsertion
     private var walkingDurationRange: ClosedRange<TimeInterval>
     private var restingDurationRange: ClosedRange<TimeInterval>
+    private var previousLongDurationState: LongDurationState?
 
     var onTransition: ((CatState, CatState) -> Void)?
     var onDurationScheduled: ((CatState, TimeInterval) -> Void)?
@@ -59,7 +60,17 @@ final class CatStateMachine {
     }
 
     func enterRandomLongDurationState() {
-        switch randomLongDurationState() {
+        let nextLong: LongDurationState
+        if let previous = previousLongDurationState {
+            // Favor natural alternating walk <-> rest rhythm (82%) instead of repeating back-to-back.
+            nextLong = (Double.random(in: 0..<1) < 0.82)
+                ? (previous == .resting ? .walking : .resting)
+                : previous
+        } else {
+            nextLong = randomLongDurationState()
+        }
+        previousLongDurationState = nextLong
+        switch nextLong {
         case .walking:
             transition(to: .walking)
             scheduleCurrentState()
@@ -69,14 +80,24 @@ final class CatStateMachine {
         }
     }
 
+    /// Quietly adopts `.resting` without firing `onTransition` or interrupting the already-playing
+    /// corner resting pose (used after typing ends so Qiaoba doesn't jump or reset visuals).
+    func resumeRestingInPlace(duration: TimeInterval) {
+        state = .resting
+        previousLongDurationState = .resting
+        onDurationScheduled?(.resting, duration)
+    }
+
     func enterWalking() {
         guard !state.isOuting, state != .dragged else { return }
+        previousLongDurationState = .walking
         transition(to: .walking)
         scheduleCurrentState()
     }
 
     func enterResting() {
         guard !state.isOuting, state != .dragged else { return }
+        previousLongDurationState = .resting
         transition(to: .resting)
         scheduleCurrentState()
     }
