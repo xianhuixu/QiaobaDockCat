@@ -10,7 +10,6 @@ final class CatMenuController: NSObject {
     var onSleep: (() -> Void)?
     var onOpenKimi: (() -> Void)?
     var onOpenQuickNote: (() -> Void)?
-    var onOpenAppLauncher: (() -> Void)?
     var onOpenHealthCenter: (() -> Void)?
     var onToggleQuickHub: (() -> Void)?
 
@@ -42,7 +41,6 @@ final class CatMenuController: NSObject {
         [
             quickItem("问 Kimi Code...", symbolName: "sparkles", action: #selector(openKimi)),
             quickItem("快速新建备忘录...", symbolName: "note.text.badge.plus", action: #selector(openQuickNote)),
-            quickItem("快捷软件启动台...", symbolName: "square.grid.2x2", action: #selector(openAppLauncher)),
             quickItem("健康提醒与番茄钟...", symbolName: "heart.text.square", action: #selector(openHealthCenter)),
             quickItem("打开乔巴快捷舱...", symbolName: "menubar.rectangle", action: #selector(toggleQuickHub))
         ]
@@ -61,10 +59,6 @@ final class CatMenuController: NSObject {
 
     @objc private func openQuickNote() {
         onOpenQuickNote?()
-    }
-
-    @objc private func openAppLauncher() {
-        onOpenAppLauncher?()
     }
 
     @objc private func openHealthCenter() {

@@ -1,6 +1,6 @@
 import AppKit
 
-struct SpriteAnimation {
+struct SpriteAnimation: @unchecked Sendable {
     var frames: [NSImage]
     var cgFrames: [CGImage]
     var fps: Double

@@ -66,6 +66,7 @@ final class CatMotionController {
     private var targetWalkStartTime: CFTimeInterval = 0
     private var onTargetWalkArrival: (@MainActor () -> Void)?
     private var isOccluded = false
+    private var animationLoadToken: UInt64 = 0
 
     var isWalkingToTarget: Bool {
         activeMovementKind == .walkToTarget
@@ -121,6 +122,7 @@ final class CatMotionController {
     }
 
     func stopAll() {
+        animationLoadToken &+= 1
         poseAnimator.stop()
         cancelMovementTimers()
         activeMovementKind = .none
@@ -134,10 +136,13 @@ final class CatMotionController {
     }
 
     func stopPoseAnimation() {
+        animationLoadToken &+= 1
         poseAnimator.stop()
     }
 
     // MARK: - Window Occlusion Auto-Sleep
+
+    var onOcclusionChanged: ((Bool) -> Void)?
 
     private func handleOcclusionChanged(_ occluded: Bool) {
         guard isOccluded != occluded else { return }
@@ -154,10 +159,11 @@ final class CatMotionController {
                 resumeTurnaroundAfterPause()
             } else if activeMovementKind != .none, let timer = walkMovementTimer {
                 let interval = adaptiveWalkTimerInterval()
-                let leewayMs = max(4, Int((interval * 1000.0) / 4.0))
+                let leewayMs = max(6, Int((interval * 1000.0) / 4.0))
                 timer.schedule(deadline: .now() + interval, repeating: interval, leeway: .milliseconds(leewayMs))
             }
         }
+        onOcclusionChanged?(occluded)
     }
 
     private func cancelMovementTimers() {
@@ -185,43 +191,115 @@ final class CatMotionController {
         onFinish: (() -> Void)? = nil,
         fallback: () -> Void
     ) {
+        animationLoadToken &+= 1
+        let token = animationLoadToken
         poseAnimator.stop()
         cancelMovementTimers()
         activeMovementKind = .none
         activeWalkAnimation = nil
         onTargetWalkArrival = nil
-        guard let animation = renderer.namedAnimation(name, loops: loops),
-              animation.frameCount > 0 else {
+
+        if let cached = renderer.cachedNamedAnimation(name, loops: loops), cached.frameCount > 0 {
+            startLoadedPoseAnimation(
+                cached,
+                name: name,
+                mirrored: mirrored,
+                loops: loops,
+                motionMode: motionMode,
+                preserveCenterX: preserveCenterX,
+                surfaceEdge: surfaceEdge,
+                crossFadeDuration: crossFadeDuration,
+                allowBurstRest: allowBurstRest,
+                skipSetImage: false,
+                onFinish: onFinish
+            )
+            return
+        }
+
+        guard renderer.hasNamedAnimation(name) else {
             fallback()
             return
         }
 
-        let sourceSize = renderer.animationSourceSize(animation)
-        let resolvedMode: CatMotionMode
-        if name == "held" && animation.frameCount > 1 {
-            resolvedMode = .none
-        } else if let motionMode {
-            resolvedMode = motionMode
-        } else if name == "idle" || name == "thinking" {
-            resolvedMode = animation.frameCount > 1 ? .none : .breathing
-        } else if name == "rest_loaf" {
-            resolvedMode = animation.frameCount > 1 ? .none : .sleepBreathing
-        } else if name == "held" {
-            resolvedMode = .pendulumSway
-        } else {
-            resolvedMode = .none
+        if let first = renderer.firstFrameOfNamedAnimation(name) {
+            let resolvedMode = resolvePoseMotionMode(name: name, frameCount: 2, motionMode: motionMode)
+            catWindow.setImage(
+                first.image,
+                cgImage: first.cgImage,
+                mirrored: mirrored,
+                sourceSize: first.sourceSize,
+                motionMode: resolvedMode,
+                preserveCenterX: preserveCenterX,
+                surfaceEdge: surfaceEdge,
+                crossFadeDuration: crossFadeDuration
+            )
         }
 
-        catWindow.setImage(
-            animation.frames[0],
-            cgImage: animation.cgFrames.first,
-            mirrored: mirrored,
-            sourceSize: sourceSize,
-            motionMode: resolvedMode,
-            preserveCenterX: preserveCenterX,
-            surfaceEdge: surfaceEdge,
-            crossFadeDuration: crossFadeDuration
-        )
+        renderer.loadNamedAnimationAsync(name, loops: loops) { [weak self] loaded in
+            guard let self,
+                  self.animationLoadToken == token,
+                  let animation = loaded,
+                  animation.frameCount > 0 else { return }
+            self.startLoadedPoseAnimation(
+                animation,
+                name: name,
+                mirrored: mirrored,
+                loops: loops,
+                motionMode: motionMode,
+                preserveCenterX: preserveCenterX,
+                surfaceEdge: surfaceEdge,
+                crossFadeDuration: 0,
+                allowBurstRest: allowBurstRest,
+                skipSetImage: true,
+                onFinish: onFinish
+            )
+        }
+    }
+
+    private func resolvePoseMotionMode(name: String, frameCount: Int, motionMode: CatMotionMode?) -> CatMotionMode {
+        if name == "held" && frameCount > 1 {
+            return .none
+        } else if let motionMode {
+            return motionMode
+        } else if name == "idle" || name == "thinking" {
+            return frameCount > 1 ? .none : .breathing
+        } else if name == "rest_loaf" {
+            return frameCount > 1 ? .none : .sleepBreathing
+        } else if name == "held" {
+            return .pendulumSway
+        } else {
+            return .none
+        }
+    }
+
+    private func startLoadedPoseAnimation(
+        _ animation: SpriteAnimation,
+        name: String,
+        mirrored: Bool,
+        loops: Bool,
+        motionMode: CatMotionMode?,
+        preserveCenterX: Bool,
+        surfaceEdge: ScreenPerimeterEdge?,
+        crossFadeDuration: CFTimeInterval,
+        allowBurstRest: Bool,
+        skipSetImage: Bool,
+        onFinish: (() -> Void)?
+    ) {
+        let sourceSize = renderer.animationSourceSize(animation)
+        let resolvedMode = resolvePoseMotionMode(name: name, frameCount: animation.frameCount, motionMode: motionMode)
+
+        if !skipSetImage {
+            catWindow.setImage(
+                animation.frames[0],
+                cgImage: animation.cgFrames.first,
+                mirrored: mirrored,
+                sourceSize: sourceSize,
+                motionMode: resolvedMode,
+                preserveCenterX: preserveCenterX,
+                surfaceEdge: surfaceEdge,
+                crossFadeDuration: crossFadeDuration
+            )
+        }
 
         let finishCallback: (() -> Void)?
         if !loops {
@@ -498,7 +576,7 @@ final class CatMotionController {
     private func startUnifiedMovementTimer(handler: @escaping @MainActor () -> Void) {
         cancelMovementTimers()
         let interval = adaptiveWalkTimerInterval()
-        let leewayMs = max(4, Int((interval * 1000.0) / 4.0))
+        let leewayMs = max(6, Int((interval * 1000.0) / 4.0))
         let source = DispatchSource.makeTimerSource(queue: .main)
         if isOccluded {
             source.schedule(deadline: .distantFuture)
@@ -551,9 +629,9 @@ final class CatMotionController {
         }
     }
 
-    /// 24 Hz (exact 2x of 12fps walk cycle) normal / 20 Hz Low Power Mode.
+    /// 18 Hz normal / 15 Hz Low Power Mode — gentler WindowServer compositing cadence for 12fps walk.
     private func adaptiveWalkTimerInterval() -> TimeInterval {
-        ProcessInfo.processInfo.isLowPowerModeEnabled ? (1.0 / 20.0) : (1.0 / 24.0)
+        ProcessInfo.processInfo.isLowPowerModeEnabled ? (1.0 / 15.0) : (1.0 / 18.0)
     }
 
     private var outingWalkSpeed: CGFloat {
@@ -862,6 +940,7 @@ final class CatMotionController {
     }
 
     private func beginTurnaroundPause() {
+        animationLoadToken &+= 1
         poseAnimator.stop()
         let settings = settingsProvider()
         let space = activitySpaceProvider()
@@ -870,7 +949,7 @@ final class CatMotionController {
             ? activeEdge.spriteMirrored(clockwise: perimeterClockwise)
             : (walkDirection < 0)
         let oldCenterX = stateMachine.position.x + catWindow.catFrameSize.width / 2
-        if let idleAnim = renderer.namedAnimation("idle", loops: true), idleAnim.frameCount > 0 {
+        if let idleAnim = renderer.cachedNamedAnimation("idle", loops: true), idleAnim.frameCount > 0 {
             let idleSourceSize = renderer.animationSourceSize(idleAnim)
             catWindow.setImage(
                 idleAnim.frames[0],
@@ -900,6 +979,7 @@ final class CatMotionController {
                 }
             }
         } else {
+            renderer.predecodeAnimations(["idle"])
             catWindow.setMotionMode(.breathing)
         }
     }

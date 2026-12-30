@@ -1,30 +1,15 @@
 import AppKit
 import Combine
 
-struct StatusBarShortcutItem: Identifiable {
-    let id: UUID
-    let name: String
-    let icon: NSImage?
-
-    init(id: UUID = UUID(), name: String, icon: NSImage? = nil) {
-        self.id = id
-        self.name = name
-        self.icon = icon
-    }
-}
-
 @MainActor
 final class StatusBarController: NSObject, NSMenuDelegate {
     struct Callbacks {
         var onToggleQuickHub: () -> Void
         var onOpenKimi: () -> Void
         var onOpenQuickNote: () -> Void
-        var onOpenAppLauncher: () -> Void
         var onOpenHealthCenter: () -> Void
         var onTogglePomodoro: () -> Void
         var onTriggerReminder: (HealthReminderKind) -> Void
-        var onLaunchShortcutID: (UUID) -> Void
-        var shortcutItemsProvider: () -> [StatusBarShortcutItem]
         var onBringCatToFront: () -> Void
         var onOpenSettings: () -> Void
         var onQuit: () -> Void
@@ -33,12 +18,9 @@ final class StatusBarController: NSObject, NSMenuDelegate {
             onToggleQuickHub: @escaping () -> Void = {},
             onOpenKimi: @escaping () -> Void = {},
             onOpenQuickNote: @escaping () -> Void = {},
-            onOpenAppLauncher: @escaping () -> Void = {},
             onOpenHealthCenter: @escaping () -> Void = {},
             onTogglePomodoro: @escaping () -> Void = {},
             onTriggerReminder: @escaping (HealthReminderKind) -> Void = { _ in },
-            onLaunchShortcutID: @escaping (UUID) -> Void = { _ in },
-            shortcutItemsProvider: @escaping () -> [StatusBarShortcutItem] = { [] },
             onBringCatToFront: @escaping () -> Void = {},
             onOpenSettings: @escaping () -> Void = {},
             onQuit: @escaping () -> Void = {}
@@ -46,12 +28,9 @@ final class StatusBarController: NSObject, NSMenuDelegate {
             self.onToggleQuickHub = onToggleQuickHub
             self.onOpenKimi = onOpenKimi
             self.onOpenQuickNote = onOpenQuickNote
-            self.onOpenAppLauncher = onOpenAppLauncher
             self.onOpenHealthCenter = onOpenHealthCenter
             self.onTogglePomodoro = onTogglePomodoro
             self.onTriggerReminder = onTriggerReminder
-            self.onLaunchShortcutID = onLaunchShortcutID
-            self.shortcutItemsProvider = shortcutItemsProvider
             self.onBringCatToFront = onBringCatToFront
             self.onOpenSettings = onOpenSettings
             self.onQuit = onQuit
@@ -170,7 +149,6 @@ final class StatusBarController: NSObject, NSMenuDelegate {
     private func rebuildMenu() {
         menu.removeAllItems()
 
-        let shortcuts = callbacks.shortcutItemsProvider()
         let record = healthManager.todayRecord
         let totalCheckIns = healthManager.totalCheckInsToday()
         let phase = healthManager.pomodoroPhase
@@ -199,11 +177,6 @@ final class StatusBarController: NSObject, NSMenuDelegate {
             "写一条快速备忘录",
             action: #selector(openQuickNote),
             imageName: "note.text"
-        ))
-        menu.addItem(makeActionItem(
-            "打开快捷软件启动器",
-            action: #selector(openAppLauncher),
-            imageName: "square.grid.2x2.fill"
         ))
         menu.addItem(.separator())
 
@@ -249,17 +222,6 @@ final class StatusBarController: NSObject, NSMenuDelegate {
         ))
         menu.addItem(.separator())
 
-        let shortcutsItem = NSMenuItem(title: "快捷软件", action: nil, keyEquivalent: "")
-        shortcutsItem.image = menuSymbolImage("square.grid.2x2.fill")
-        shortcutsItem.submenu = makeShortcutMenu(shortcuts)
-        menu.addItem(shortcutsItem)
-        menu.addItem(makeActionItem(
-            "打开快捷软件启动器",
-            action: #selector(openAppLauncher),
-            imageName: "square.grid.2x2.fill"
-        ))
-        menu.addItem(.separator())
-
         menu.addItem(makeActionItem(
             "把乔巴叫到前台",
             action: #selector(bringCatToFront),
@@ -292,38 +254,6 @@ final class StatusBarController: NSObject, NSMenuDelegate {
             item.target = self
             item.image = menuSymbolImage(kind.symbolName)
             item.representedObject = kind.rawValue
-            submenu.addItem(item)
-        }
-        return submenu
-    }
-
-    private func makeShortcutMenu(_ shortcuts: [StatusBarShortcutItem]) -> NSMenu {
-        let submenu = NSMenu(title: "快捷软件")
-        submenu.autoenablesItems = false
-        guard !shortcuts.isEmpty else {
-            let emptyItem = NSMenuItem(
-                title: "还没有添加快捷软件",
-                action: nil,
-                keyEquivalent: ""
-            )
-            emptyItem.isEnabled = false
-            submenu.addItem(emptyItem)
-            return submenu
-        }
-
-        for shortcut in shortcuts {
-            let item = NSMenuItem(
-                title: shortcut.name,
-                action: #selector(launchShortcut(_:)),
-                keyEquivalent: ""
-            )
-            item.target = self
-            item.representedObject = shortcut.id.uuidString
-            if let icon = shortcut.icon {
-                let image = (icon.copy() as? NSImage) ?? icon
-                image.size = NSSize(width: 16, height: 16)
-                item.image = image
-            }
             submenu.addItem(item)
         }
         return submenu
@@ -390,10 +320,6 @@ final class StatusBarController: NSObject, NSMenuDelegate {
         callbacks.onOpenQuickNote()
     }
 
-    @objc private func openAppLauncher() {
-        callbacks.onOpenAppLauncher()
-    }
-
     @objc private func openHealthCenter() {
         callbacks.onOpenHealthCenter()
     }
@@ -406,12 +332,6 @@ final class StatusBarController: NSObject, NSMenuDelegate {
         guard let rawValue = sender.representedObject as? String,
               let kind = HealthReminderKind(rawValue: rawValue) else { return }
         callbacks.onTriggerReminder(kind)
-    }
-
-    @objc private func launchShortcut(_ sender: NSMenuItem) {
-        guard let rawValue = sender.representedObject as? String,
-              let id = UUID(uuidString: rawValue) else { return }
-        callbacks.onLaunchShortcutID(id)
     }
 
     @objc private func bringCatToFront() {

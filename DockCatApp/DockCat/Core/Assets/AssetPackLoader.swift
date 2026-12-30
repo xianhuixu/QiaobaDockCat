@@ -1,5 +1,6 @@
 import AppKit
 import Foundation
+import ImageIO
 
 enum AssetPackLoaderError: Error, Equatable {
     case notDirectory
@@ -43,14 +44,28 @@ final class AssetPackLoader {
     }
 
     func loadSelectedPack(selectedID: String) -> CatAssetPack {
-        prepareCustomPacksDirectory()
         if selectedID == Self.defaultPackID || selectedID == "default-lizz" {
             return loadDefaultPack()
         }
+        prepareCustomPacksDirectory(refreshDefaultPackBackup: false)
         if let custom = customPacks(allowIncomplete: true).first(where: { $0.id == selectedID }) {
             return custom
         }
         return loadDefaultPack()
+    }
+
+    func prepareCustomPacksDirectoryInBackground(refreshDefaultPackBackup: Bool) {
+        let bundleURL = bundle.bundleURL
+        let appSupportURL = applicationSupportURL
+        DispatchQueue.global(qos: .utility).async {
+            let localBundle = Bundle(url: bundleURL) ?? .main
+            let localLoader = AssetPackLoader(
+                fileManager: FileManager(),
+                bundle: localBundle,
+                applicationSupportURL: appSupportURL
+            )
+            localLoader.prepareCustomPacksDirectory(refreshDefaultPackBackup: refreshDefaultPackBackup)
+        }
     }
 
     func loadDefaultPack() -> CatAssetPack {
@@ -259,14 +274,44 @@ final class AssetPackLoader {
             DockCatLog.assets.error("Failed to seed default-lizz because bundled DefaultCat was not found")
             return
         }
+        let signatureURL = destination.appendingPathComponent(".backup_signature")
+        let destinationManifestURL = destination.appendingPathComponent("manifest.json")
+        let currentSignature = defaultPackBackupSignature(at: source)
+        if fileManager.fileExists(atPath: destinationManifestURL.path),
+           let existingSignature = try? String(contentsOf: signatureURL, encoding: .utf8),
+           existingSignature == currentSignature {
+            return
+        }
         do {
             if fileManager.fileExists(atPath: destination.path) {
                 try fileManager.removeItem(at: destination)
             }
             try fileManager.copyItem(at: source, to: destination)
+            try currentSignature.write(to: signatureURL, atomically: true, encoding: .utf8)
         } catch {
             DockCatLog.assets.error("Failed to refresh default-lizz backup: \(error.localizedDescription)")
         }
+    }
+
+    private func defaultPackBackupSignature(at root: URL) -> String {
+        let manifestURL = root.appendingPathComponent("manifest.json")
+        let manifestBytes = (try? Data(contentsOf: manifestURL)) ?? Data()
+        var pngCount = 0
+        if let enumerator = fileManager.enumerator(
+            at: root,
+            includingPropertiesForKeys: [.isRegularFileKey],
+            options: [.skipsHiddenFiles]
+        ) {
+            for case let fileURL as URL in enumerator {
+                if fileURL.pathExtension.lowercased() == "png" {
+                    pngCount += 1
+                }
+            }
+        }
+        var hasher = Hasher()
+        hasher.combine(manifestBytes)
+        hasher.combine(pngCount)
+        return "\(manifestBytes.count)-\(pngCount)-\(hasher.finalize())"
     }
 
     private func seedDefaultPackIconsIfNeeded(in customRoot: URL) {
@@ -520,6 +565,13 @@ final class AssetPackLoader {
         ]
     }
 
+    private func isLoadableImageFile(_ url: URL) -> Bool {
+        guard let source = CGImageSourceCreateWithURL(url as CFURL, [kCGImageSourceShouldCache: false] as CFDictionary) else {
+            return false
+        }
+        return CGImageSourceGetCount(source) > 0
+    }
+
     private func loadablePoseURLs(in directoryURL: URL) -> [URL] {
         guard let urls = try? fileManager.contentsOfDirectory(
             at: directoryURL,
@@ -532,7 +584,7 @@ final class AssetPackLoader {
         return urls
             .filter { url in
                 let values = try? url.resourceValues(forKeys: [.isRegularFileKey])
-                return values?.isRegularFile == true && NSImage(contentsOf: url) != nil
+                return values?.isRegularFile == true && isLoadableImageFile(url)
             }
             .sorted { $0.lastPathComponent.localizedStandardCompare($1.lastPathComponent) == .orderedAscending }
     }
@@ -549,7 +601,7 @@ final class AssetPackLoader {
         return urls
             .filter { url in
                 let values = try? url.resourceValues(forKeys: [.isRegularFileKey])
-                return values?.isRegularFile == true && NSImage(contentsOf: url) != nil
+                return values?.isRegularFile == true && isLoadableImageFile(url)
             }
             .sorted { $0.lastPathComponent.localizedStandardCompare($1.lastPathComponent) == .orderedAscending }
     }

@@ -479,8 +479,15 @@ final class CatView: NSView {
         textLayer.contentsScale = window?.backingScaleFactor ?? 2
         textLayer.bounds = CGRect(origin: .zero, size: layerSize)
 
-        let startX = bounds.midX
-        let startY: CGFloat = 8
+        let startX: CGFloat
+        let startY: CGFloat
+        if let visible = visibleSpriteRectInLocalBounds() {
+            startX = visible.midX
+            startY = max(28, min(bounds.height - 16, visible.minY + 4))
+        } else {
+            startX = bounds.midX
+            startY = max(28, bounds.height * 0.35)
+        }
 
         CATransaction.begin()
         CATransaction.setDisableActions(true)
@@ -568,11 +575,93 @@ final class CatView: NSView {
         )
     }
 
+    /// Computes Qiaoba's exact visible (opaque) bounding rect inside `CatView`'s flipped local bounds
+    /// (origin at top-left, +Y down), accounting for paw sink, mirroring, and perimeter edge rotation.
+    func visibleSpriteRectInLocalBounds() -> CGRect? {
+        guard let cg = currentCGImage, hasValidSpriteLayout,
+              bounds.width > 0, bounds.height > 0,
+              let norm = normalizedOpaqueBounds(for: cg, threshold: 28) else {
+            return nil
+        }
+
+        let localSize = _surfaceEdge.isVertical
+            ? CGSize(width: bounds.height, height: bounds.width)
+            : bounds.size
+        let target = bottomAlignedAspectFitRect(
+            imageSize: lastLaidOutImageSize,
+            in: CGRect(origin: .zero, size: localSize)
+        )
+
+        let uMin = _isMirrored ? (1.0 - norm.maxX) : norm.minX
+        let uMax = _isMirrored ? (1.0 - norm.minX) : norm.maxX
+        let vMin = norm.minY
+        let vMax = norm.maxY
+
+        let sx0 = target.minX + uMin * target.width
+        let sx1 = target.minX + uMax * target.width
+        let sy0 = target.minY + vMin * target.height
+        let sy1 = target.minY + vMax * target.height
+
+        let angle = _surfaceEdge.surfaceRotationRadians
+        let cosA = cos(angle)
+        let sinA = sin(angle)
+        let surfaceMidX = localSize.width / 2
+        let surfaceMidY = localSize.height / 2
+        let corners = [
+            CGPoint(x: sx0, y: sy0),
+            CGPoint(x: sx1, y: sy0),
+            CGPoint(x: sx0, y: sy1),
+            CGPoint(x: sx1, y: sy1)
+        ]
+
+        var minX = CGFloat.greatestFiniteMagnitude
+        var minY = CGFloat.greatestFiniteMagnitude
+        var maxX = -CGFloat.greatestFiniteMagnitude
+        var maxY = -CGFloat.greatestFiniteMagnitude
+        for pt in corners {
+            let rx = pt.x - surfaceMidX
+            let ry = pt.y - surfaceMidY
+            let bx = (rx * cosA - ry * sinA) + bounds.midX
+            let by = (rx * sinA + ry * cosA) + bounds.midY
+            minX = min(minX, bx)
+            minY = min(minY, by)
+            maxX = max(maxX, bx)
+            maxY = max(maxY, by)
+        }
+
+        let rect = CGRect(x: minX, y: minY, width: max(0, maxX - minX), height: max(0, maxY - minY))
+            .intersection(bounds)
+        return rect.isEmpty ? nil : rect
+    }
+
+    /// Maps Qiaoba's exact visible (opaque) sprite bounds onto macOS screen coordinates (+Y up),
+    /// given `catScreenRect` (the screen-space frame of `CatView`).
+    func visibleSpriteScreenRect(forCatScreenRect catScreenRect: NSRect) -> NSRect {
+        guard let localRect = visibleSpriteRectInLocalBounds(),
+              bounds.width > 0, bounds.height > 0 else {
+            return catScreenRect
+        }
+        // `CatView` is flipped (+Y down), whereas macOS screen coordinates are unflipped (+Y up).
+        let x = catScreenRect.minX + localRect.minX
+        let y = catScreenRect.minY + (bounds.height - localRect.maxY)
+        return NSRect(x: x, y: y, width: localRect.width, height: localRect.height)
+    }
+
+    /// Pixel-exact opacity test at a point in the owning window's coordinate space.
+    func isOpaque(atWindowPoint windowPoint: NSPoint) -> Bool {
+        let localPoint = convert(windowPoint, from: nil)
+        return isOpaque(atLocalPoint: localPoint)
+    }
+
     override func hitTest(_ point: NSPoint) -> NSView? {
-        guard !isHidden, alphaValue > 0.01 else { return nil }
         let localPoint = convert(point, from: superview)
-        guard bounds.contains(localPoint) else { return nil }
-        guard let cg = currentCGImage, hasValidSpriteLayout else { return nil }
+        return isOpaque(atLocalPoint: localPoint) ? self : nil
+    }
+
+    private func isOpaque(atLocalPoint localPoint: NSPoint) -> Bool {
+        guard !isHidden, alphaValue > 0.01 else { return false }
+        guard bounds.contains(localPoint) else { return false }
+        guard let cg = currentCGImage, hasValidSpriteLayout else { return false }
 
         // Inverse-rotate from CatView bounds into surfaceLayer's local coordinate space.
         let localSize = _surfaceEdge.isVertical
@@ -593,7 +682,7 @@ final class CatView: NSView {
             in: CGRect(origin: .zero, size: localSize)
         )
         guard target.width > 0, target.height > 0, target.contains(surfacePt) else {
-            return nil
+            return false
         }
 
         var u = (surfacePt.x - target.minX) / target.width
@@ -604,7 +693,53 @@ final class CatView: NSView {
 
         let px = Int((u * CGFloat(cg.width)).rounded(.down))
         let py = Int((v * CGFloat(cg.height)).rounded(.down))
-        return isOpaqueNear(cgImage: cg, x: px, y: py, radius: 2, threshold: 28) ? self : nil
+        return isOpaqueNear(cgImage: cg, x: px, y: py, radius: 2, threshold: 28)
+    }
+
+    /// Scans the backing CGImage with stride 2 to find the normalized opaque bounding box in [0, 1]^2.
+    /// Called only on demand (banner/bubble popup or symbol emission), never on animation ticks.
+    private func normalizedOpaqueBounds(for cgImage: CGImage, threshold: UInt8) -> CGRect? {
+        let width = cgImage.width
+        let height = cgImage.height
+        guard width > 0, height > 0,
+              let alphaOffset = Self.alphaByteOffset(for: cgImage),
+              let cfData = cgImage.dataProvider?.data,
+              let basePtr = CFDataGetBytePtr(cfData) else {
+            return nil
+        }
+        let dataLength = CFDataGetLength(cfData)
+        let bytesPerRow = cgImage.bytesPerRow
+        let bytesPerPixel = cgImage.bitsPerPixel / 8
+
+        var minX = width
+        var minY = height
+        var maxX = -1
+        var maxY = -1
+
+        var row = 0
+        while row < height {
+            let rowOffset = row * bytesPerRow
+            var col = 0
+            while col < width {
+                let offset = rowOffset + col * bytesPerPixel + alphaOffset
+                if offset >= 0 && offset < dataLength && basePtr[offset] >= threshold {
+                    if col < minX { minX = col }
+                    if col > maxX { maxX = col }
+                    if row < minY { minY = row }
+                    if row > maxY { maxY = row }
+                }
+                col += 2
+            }
+            row += 2
+        }
+
+        guard maxX >= minX, maxY >= minY else { return nil }
+        return CGRect(
+            x: CGFloat(minX) / CGFloat(width),
+            y: CGFloat(minY) / CGFloat(height),
+            width: CGFloat(min(width, maxX + 2) - minX) / CGFloat(width),
+            height: CGFloat(min(height, maxY + 2) - minY) / CGFloat(height)
+        )
     }
 
     /// Zero-copy pixel alpha hit check directly against the backing CGImage buffer.

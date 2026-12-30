@@ -41,6 +41,7 @@ final class DockCatApplication: NSObject, NSApplicationDelegate {
     private var startupTimer: Timer?
     private var stateEndDate: Date?
     private var shouldUseStartPositionForNextTransition = false
+    private var isVisualsPausedForSleep = false
 
     private var strings: AppStrings {
         AppStrings(language: settings.language)
@@ -56,9 +57,9 @@ final class DockCatApplication: NSObject, NSApplicationDelegate {
         collectableInventory = collectableInventoryStore.load()
         configureUsageSessionTracker()
 
-        assetLoader.prepareCustomPacksDirectory(refreshDefaultPackBackup: true)
         defaultAssetPack = assetLoader.loadDefaultPack()
         assetPack = assetLoader.loadSelectedPack(selectedID: settings.selectedAssetPackID)
+        assetLoader.prepareCustomPacksDirectoryInBackground(refreshDefaultPackBackup: true)
         RuntimeDiagnostics.record("loaded assetPack id=\(assetPack.id) root=\(assetPack.rootURL.path)")
 
         iconController.updateIconSource(appIconStore.prepareActiveIconSource(selectedPack: assetPack))
@@ -186,6 +187,14 @@ final class DockCatApplication: NSObject, NSApplicationDelegate {
                 self?.startPositionAnchor() ?? .zero
             }
         )
+        motionController.onOcclusionChanged = { [weak self] occluded in
+            guard let self else { return }
+            if occluded {
+                self.behaviorDirector.pause()
+            } else if !self.isVisualsPausedForSleep {
+                self.behaviorDirector.resume()
+            }
+        }
     }
 
     private func configureCoordinators() {
@@ -252,6 +261,14 @@ final class DockCatApplication: NSObject, NSApplicationDelegate {
                 onRecallOuting: { [weak self] in self?.outingCoordinator.showRecallConfirmation() }
             )
         )
+        companionCoordinator.onSystemSuspensionChanged = { [weak self] isSuspended in
+            guard let self else { return }
+            if isSuspended {
+                self.pauseVisualsForSleep()
+            } else {
+                self.resumeVisualsAfterWake()
+            }
+        }
     }
 
     private func configureMemoryPressureMonitor() {
@@ -353,7 +370,6 @@ final class DockCatApplication: NSObject, NSApplicationDelegate {
             onSettings: { [weak self] in self?.showSettings() },
             onOpenKimi: { [weak self] in self?.companionCoordinator.openKimiChat() },
             onOpenQuickNote: { [weak self] in self?.companionCoordinator.openQuickNote() },
-            onOpenAppLauncher: { [weak self] in self?.companionCoordinator.openAppLauncher() },
             onOpenHealthCenter: { [weak self] in self?.companionCoordinator.openHealthCenter() },
             onToggleQuickHub: { [weak self] in self?.companionCoordinator.toggleQuickHub() }
         ))
@@ -478,6 +494,8 @@ final class DockCatApplication: NSObject, NSApplicationDelegate {
     }
 
     private func pauseVisualsForSleep() {
+        guard !isVisualsPausedForSleep else { return }
+        isVisualsPausedForSleep = true
         behaviorDirector.pause()
         motionController.stopAll()
         catWindow.setMotionMode(.none)
@@ -486,10 +504,14 @@ final class DockCatApplication: NSObject, NSApplicationDelegate {
     }
 
     private func resumeVisualsAfterWake() {
+        guard isVisualsPausedForSleep else { return }
+        isVisualsPausedForSleep = false
         let state = stateMachine.state
         guard !state.isOuting, state != .dragged, companionCoordinator.transientBubbleKind == nil else { return }
         applyState(state)
-        behaviorDirector.resume()
+        if !catWindow.isOccluded {
+            behaviorDirector.resume()
+        }
     }
 
     private func configureDockObserver() {
@@ -871,7 +893,7 @@ final class DockCatApplication: NSObject, NSApplicationDelegate {
     }
 
     private func currentCatScreenFrame() -> NSRect {
-        catWindow.panel.convertToScreen(catWindow.catView.frame)
+        catWindow.visibleCatScreenFrame()
     }
 
     private func startPositionAnchor() -> CGPoint {

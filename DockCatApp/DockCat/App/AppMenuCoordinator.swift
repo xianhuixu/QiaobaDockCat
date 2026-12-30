@@ -15,7 +15,6 @@ final class AppMenuCoordinator: NSObject {
         let onSettings: () -> Void
         let onOpenKimi: () -> Void
         let onOpenQuickNote: () -> Void
-        let onOpenAppLauncher: () -> Void
         let onOpenHealthCenter: () -> Void
         let onToggleQuickHub: () -> Void
     }
@@ -35,7 +34,6 @@ final class AppMenuCoordinator: NSObject {
         catMenuController.onSleep = { NSApplication.shared.terminate(nil) }
         catMenuController.onOpenKimi = actions.onOpenKimi
         catMenuController.onOpenQuickNote = actions.onOpenQuickNote
-        catMenuController.onOpenAppLauncher = actions.onOpenAppLauncher
         catMenuController.onOpenHealthCenter = actions.onOpenHealthCenter
         catMenuController.onToggleQuickHub = actions.onToggleQuickHub
 
@@ -51,7 +49,6 @@ final class AppMenuCoordinator: NSObject {
         dockMenuController.onSleep = { NSApplication.shared.terminate(nil) }
         dockMenuController.onOpenKimi = actions.onOpenKimi
         dockMenuController.onOpenQuickNote = actions.onOpenQuickNote
-        dockMenuController.onOpenAppLauncher = actions.onOpenAppLauncher
         dockMenuController.onOpenHealthCenter = actions.onOpenHealthCenter
         dockMenuController.onToggleQuickHub = actions.onToggleQuickHub
 

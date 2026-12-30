@@ -21,9 +21,9 @@ final class CatWindowController {
     let panel: NSPanel
     let catView: CatView
     private let rootView: NSView
-    private let bubbleView: SpeechBubbleView
+    private var bubbleView: SpeechBubbleView?
     private let fallbackCatSize = CGSize(width: 96, height: 96)
-    private let topHeadroom: CGFloat = 36
+    private let topHeadroom: CGFloat = 0
     private var bubbleSize = CGSize(width: 220, height: 78)
     private var imageScale: CGFloat = 0.1
     private var logicalCanvasSize: CGSize?
@@ -33,6 +33,8 @@ final class CatWindowController {
     private var currentMirrored = false
     private var lastCommittedOrigin: CGPoint?
     nonisolated(unsafe) private var occlusionObserver: NSObjectProtocol?
+    nonisolated(unsafe) private var localMouseMoveMonitor: Any?
+    nonisolated(unsafe) private var globalMouseMoveMonitor: Any?
     private(set) var isOccluded = false
 
     var onOcclusionChanged: ((Bool) -> Void)?
@@ -41,16 +43,35 @@ final class CatWindowController {
         catView.frame.size
     }
 
+    /// Returns Qiaoba's exact visible (opaque) bounding rect in screen coordinates (+Y up),
+    /// trimming all transparent canvas headroom regardless of pose or perimeter edge rotation.
+    func visibleCatScreenFrame() -> NSRect {
+        let catScreenRect = panel.convertToScreen(catView.frame)
+        return catView.visibleSpriteScreenRect(forCatScreenRect: catScreenRect)
+    }
+
+    private var isBubbleVisible: Bool {
+        guard let bubbleView else { return false }
+        return !bubbleView.isHidden
+    }
+
+    private func ensureBubbleView() -> SpeechBubbleView {
+        if let bubbleView {
+            return bubbleView
+        }
+        let created = SpeechBubbleView(frame: NSRect(origin: .zero, size: bubbleSize))
+        bubbleView = created
+        rootView.addSubview(created)
+        return created
+    }
+
     init() {
         let initialSize = CGSize(width: 240, height: 190)
         rootView = PassThroughRootView(frame: NSRect(origin: .zero, size: initialSize))
         rootView.wantsLayer = true
         rootView.layer?.masksToBounds = false
-        bubbleView = SpeechBubbleView(frame: NSRect(origin: .zero, size: bubbleSize))
-        bubbleView.isHidden = true
         catView = CatView(frame: NSRect(origin: .zero, size: fallbackCatSize))
         rootView.addSubview(catView)
-        rootView.addSubview(bubbleView)
         panel = NSPanel(
             contentRect: NSRect(origin: .zero, size: initialSize),
             styleMask: [.borderless, .nonactivatingPanel],
@@ -65,7 +86,9 @@ final class CatWindowController {
         panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary, .ignoresCycle]
         panel.hidesOnDeactivate = false
         panel.worksWhenModal = true
-        panel.ignoresMouseEvents = false
+        // Default to click-through; event-driven mouse monitoring toggles to `false` only
+        // while the cursor hovers over opaque Qiaoba pixels or a visible speech bubble.
+        panel.ignoresMouseEvents = true
         updateLayout(catSize: fallbackCatSize)
         observeOcclusion()
     }
@@ -73,6 +96,12 @@ final class CatWindowController {
     deinit {
         if let occlusionObserver {
             NotificationCenter.default.removeObserver(occlusionObserver)
+        }
+        if let localMouseMoveMonitor {
+            NSEvent.removeMonitor(localMouseMoveMonitor)
+        }
+        if let globalMouseMoveMonitor {
+            NSEvent.removeMonitor(globalMouseMoveMonitor)
         }
     }
 
@@ -88,26 +117,94 @@ final class CatWindowController {
                 guard occluded != self.isOccluded else { return }
                 self.isOccluded = occluded
                 self.catView.setOccluded(occluded)
+                if occluded {
+                    self.removeMousePassThroughMonitors()
+                    self.setIgnoresMouseEventsIfNeeded(true)
+                } else if self.panel.isVisible {
+                    self.installMousePassThroughMonitors()
+                    self.refreshMousePassThroughForCurrentCursor()
+                }
                 self.onOcclusionChanged?(occluded)
             }
         }
+    }
+
+    private func installMousePassThroughMonitors() {
+        guard localMouseMoveMonitor == nil, globalMouseMoveMonitor == nil else { return }
+        localMouseMoveMonitor = NSEvent.addLocalMonitorForEvents(matching: [.mouseMoved]) { [weak self] event in
+            MainActor.assumeIsolated {
+                self?.refreshMousePassThroughForCurrentCursor()
+            }
+            return event
+        }
+        globalMouseMoveMonitor = NSEvent.addGlobalMonitorForEvents(matching: [.mouseMoved]) { [weak self] _ in
+            MainActor.assumeIsolated {
+                self?.refreshMousePassThroughForCurrentCursor()
+            }
+        }
+    }
+
+    private func removeMousePassThroughMonitors() {
+        if let localMouseMoveMonitor {
+            NSEvent.removeMonitor(localMouseMoveMonitor)
+            self.localMouseMoveMonitor = nil
+        }
+        if let globalMouseMoveMonitor {
+            NSEvent.removeMonitor(globalMouseMoveMonitor)
+            self.globalMouseMoveMonitor = nil
+        }
+    }
+
+    private func setIgnoresMouseEventsIfNeeded(_ ignores: Bool) {
+        guard panel.ignoresMouseEvents != ignores else { return }
+        panel.ignoresMouseEvents = ignores
+    }
+
+    /// Ultra-fast event-driven pass-through check: when the cursor is outside `panel.frame`
+    /// (99% of mouse movement), returns immediately after a single CGRect check with zero IPC.
+    /// Inside `panel.frame`, enables mouse events strictly over opaque Qiaoba pixels or a visible bubble.
+    private func refreshMousePassThroughForCurrentCursor() {
+        guard panel.isVisible, !isOccluded else {
+            setIgnoresMouseEventsIfNeeded(true)
+            return
+        }
+        // Never interrupt an active click/drag on Qiaoba or the speech bubble.
+        if NSEvent.pressedMouseButtons != 0 && !panel.ignoresMouseEvents {
+            return
+        }
+        let mouseScreenPoint = NSEvent.mouseLocation
+        guard panel.frame.contains(mouseScreenPoint) else {
+            setIgnoresMouseEventsIfNeeded(true)
+            return
+        }
+        let windowPoint = panel.convertPoint(fromScreen: mouseScreenPoint)
+        let hitsBubble = isBubbleVisible && (bubbleView?.frame.contains(windowPoint) == true)
+        let hitsCat = hitsBubble ? false : catView.isOpaque(atWindowPoint: windowPoint)
+        setIgnoresMouseEventsIfNeeded(!(hitsBubble || hitsCat))
     }
 
     func show(at anchor: CGPoint) {
         setAnchor(anchor)
         RuntimeDiagnostics.record("show panel frame=\(panel.frame) anchor=\(anchor)")
         panel.orderFrontRegardless()
+        if !isOccluded {
+            installMousePassThroughMonitors()
+            refreshMousePassThroughForCurrentCursor()
+        }
     }
 
     func hide() {
         catView.motionMode = .none
+        removeMousePassThroughMonitors()
+        setIgnoresMouseEventsIfNeeded(true)
         panel.orderOut(nil)
     }
 
     func setAnchor(_ anchor: CGPoint) {
-        if !bubbleView.isHidden {
+        if isBubbleVisible {
             layoutWithClampedBubble(catSize: catView.frame.size, anchor: anchor)
             lastCommittedOrigin = panel.frame.origin
+            refreshMousePassThroughForCurrentCursor()
             return
         }
         let scale = max(1.0, panel.backingScaleFactor)
@@ -125,6 +222,10 @@ final class CatWindowController {
         }
         lastCommittedOrigin = alignedOrigin
         panel.setFrameOrigin(alignedOrigin)
+        // Fast-path: only re-check pixel alpha if cursor is currently inside panel or panel is active.
+        if !panel.ignoresMouseEvents || panel.frame.contains(NSEvent.mouseLocation) {
+            refreshMousePassThroughForCurrentCursor()
+        }
     }
 
     func refreshVisibilityAfterWorkspaceChange() {
@@ -165,7 +266,7 @@ final class CatWindowController {
             surfaceEdge = newEdge
         }
         let newSize = scaledSize(for: image, sourceSize: sourceSize)
-        if !edgeChanged && catView.frame.size == newSize && bubbleView.isHidden {
+        if !edgeChanged && catView.frame.size == newSize && !isBubbleVisible {
             currentImage = image
             currentSourceSize = sourceSize
             currentMirrored = mirrored
@@ -267,11 +368,12 @@ final class CatWindowController {
         onSecondary: @escaping () -> Void
     ) {
         bubbleSize = textBubbleSize(message: message, width: 260, minimumHeight: 86)
-        bubbleView.isHidden = false
+        let bubble = ensureBubbleView()
+        bubble.isHidden = false
         updateLayoutPreservingAnchor(catSize: catView.frame.size)
-        bubbleView.configure(message: message, primaryTitle: primaryTitle, secondaryTitle: secondaryTitle)
-        bubbleView.onPrimary = { _ in onPrimary() }
-        bubbleView.onSecondary = onSecondary
+        bubble.configure(message: message, primaryTitle: primaryTitle, secondaryTitle: secondaryTitle)
+        bubble.onPrimary = { _ in onPrimary() }
+        bubble.onSecondary = onSecondary
     }
 
     func showBubble(
@@ -280,11 +382,12 @@ final class CatWindowController {
         onPrimary: @escaping () -> Void
     ) {
         bubbleSize = textBubbleSize(message: message, width: 260, minimumHeight: 86)
-        bubbleView.isHidden = false
+        let bubble = ensureBubbleView()
+        bubble.isHidden = false
         updateLayoutPreservingAnchor(catSize: catView.frame.size)
-        bubbleView.configure(message: message, primaryTitle: primaryTitle, secondaryTitle: nil)
-        bubbleView.onPrimary = { _ in onPrimary() }
-        bubbleView.onSecondary = nil
+        bubble.configure(message: message, primaryTitle: primaryTitle, secondaryTitle: nil)
+        bubble.onPrimary = { _ in onPrimary() }
+        bubble.onSecondary = nil
     }
 
     func showImageBubble(
@@ -296,11 +399,12 @@ final class CatWindowController {
     ) {
         let minimumHeight: CGFloat = 86
         bubbleSize = imageBubbleSize(message: message, width: 260, minimumHeight: minimumHeight, hasImage: image != nil, hasImageTitle: imageTitle?.isEmpty == false)
-        bubbleView.isHidden = false
+        let bubble = ensureBubbleView()
+        bubble.isHidden = false
         updateLayoutPreservingAnchor(catSize: catView.frame.size)
-        bubbleView.configureImage(message: message, image: image, imageTitle: imageTitle, primaryTitle: primaryTitle)
-        bubbleView.onPrimary = { _ in onPrimary() }
-        bubbleView.onSecondary = nil
+        bubble.configureImage(message: message, image: image, imageTitle: imageTitle, primaryTitle: primaryTitle)
+        bubble.onPrimary = { _ in onPrimary() }
+        bubble.onSecondary = nil
     }
 
     func showInputBubble(
@@ -313,17 +417,21 @@ final class CatWindowController {
         onSecondary: @escaping () -> Void
     ) {
         bubbleSize = inputBubbleSize(message: message, width: 260, minimumHeight: 112)
-        bubbleView.isHidden = false
+        let bubble = ensureBubbleView()
+        bubble.isHidden = false
         updateLayoutPreservingAnchor(catSize: catView.frame.size)
-        bubbleView.configureInput(message: message, value: value, primaryTitle: primaryTitle, secondaryTitle: secondaryTitle, minuteUnit: minuteUnit)
-        bubbleView.onPrimary = { value in onPrimary(value ?? "") }
-        bubbleView.onSecondary = onSecondary
+        bubble.configureInput(message: message, value: value, primaryTitle: primaryTitle, secondaryTitle: secondaryTitle, minuteUnit: minuteUnit)
+        bubble.onPrimary = { value in onPrimary(value ?? "") }
+        bubble.onSecondary = onSecondary
     }
 
     func hideBubble() {
-        bubbleView.isHidden = true
+        guard let bubbleView else { return }
         bubbleView.onPrimary = nil
         bubbleView.onSecondary = nil
+        bubbleView.isHidden = true
+        bubbleView.removeFromSuperview()
+        self.bubbleView = nil
         bubbleSize = CGSize(width: 220, height: 78)
         updateLayoutPreservingAnchor(catSize: catView.frame.size)
     }
@@ -343,9 +451,10 @@ final class CatWindowController {
     }
 
     private func updateLayout(catSize: CGSize) {
-        let activeBubbleSize = bubbleView.isHidden ? .zero : bubbleSize
-        let bubbleSpacing: CGFloat = bubbleView.isHidden ? 0 : 16
-        let extraTop: CGFloat = (bubbleView.isHidden && surfaceEdge == .bottom) ? topHeadroom : 0
+        let bubbleVisible = isBubbleVisible
+        let activeBubbleSize = bubbleVisible ? bubbleSize : .zero
+        let bubbleSpacing: CGFloat = bubbleVisible ? 16 : 0
+        let extraTop: CGFloat = (!bubbleVisible && surfaceEdge == .bottom) ? topHeadroom : 0
         let rootWidth = max(catSize.width, activeBubbleSize.width)
         let rootHeight = catSize.height + activeBubbleSize.height + bubbleSpacing + extraTop
         rootView.frame = NSRect(x: 0, y: 0, width: rootWidth, height: rootHeight)
@@ -355,7 +464,7 @@ final class CatWindowController {
             width: catSize.width,
             height: catSize.height
         )
-        bubbleView.frame = NSRect(
+        bubbleView?.frame = NSRect(
             x: (rootWidth - activeBubbleSize.width) / 2,
             y: catSize.height + 8,
             width: activeBubbleSize.width,
@@ -366,21 +475,24 @@ final class CatWindowController {
 
     private func updateLayoutPreservingAnchor(catSize: CGSize) {
         let anchor = currentAnchor()
-        if !bubbleView.isHidden {
+        if isBubbleVisible {
             layoutWithClampedBubble(catSize: catSize, anchor: anchor)
+            refreshMousePassThroughForCurrentCursor()
             return
         }
         updateLayout(catSize: catSize)
         if panel.isVisible {
             setAnchor(anchor)
+            refreshMousePassThroughForCurrentCursor()
         }
     }
 
     /// Keeps `catView` pinned at `anchor` while clamping `bubbleView` strictly inside the
-    /// active screen's `visibleFrame` so banners never clip off the left, right, or top edge.
+    /// active screen's `visibleFrame` and snug against Qiaoba's exact visible body on all 4 edges.
     private func layoutWithClampedBubble(catSize: CGSize, anchor: CGPoint) {
         let catScreenRect = NSRect(origin: anchor, size: catSize)
-        let centerPoint = NSPoint(x: catScreenRect.midX, y: catScreenRect.midY)
+        let visibleCatRect = catView.visibleSpriteScreenRect(forCatScreenRect: catScreenRect)
+        let centerPoint = NSPoint(x: visibleCatRect.midX, y: visibleCatRect.midY)
         let screen = NSScreen.screens.first { $0.frame.contains(centerPoint) }
             ?? NSScreen.main
             ?? NSScreen.screens.first
@@ -390,17 +502,21 @@ final class CatWindowController {
 
         let minBubbleX = visible.minX + margin
         let maxBubbleX = max(minBubbleX, visible.maxX - margin - bubbleSize.width)
-        let idealBubbleX = catScreenRect.midX - bubbleSize.width / 2
+        let idealBubbleX = visibleCatRect.midX - bubbleSize.width / 2
         let bubbleX = min(maxBubbleX, max(minBubbleX, idealBubbleX))
 
         let minBubbleY = visible.minY + margin
         let maxBubbleY = max(minBubbleY, visible.maxY - margin - bubbleSize.height)
-        // Trim transparent headroom inside the 640x640 canvas (after paw sink) so banner sits close to Qiaoba's ears.
-        let canvasHeadroom: CGFloat = surfaceEdge.isVertical ? 0 : (catScreenRect.height * 0.30)
-        let aboveY = catScreenRect.maxY - canvasHeadroom + 4
-        let belowY = catScreenRect.minY - spacing - bubbleSize.height
+        let aboveY = visibleCatRect.maxY + spacing
+        let belowY = visibleCatRect.minY - spacing - bubbleSize.height
         let bubbleY: CGFloat
-        if aboveY <= maxBubbleY {
+        if surfaceEdge == .top {
+            if belowY >= minBubbleY {
+                bubbleY = min(maxBubbleY, belowY)
+            } else {
+                bubbleY = min(maxBubbleY, max(minBubbleY, aboveY))
+            }
+        } else if aboveY <= maxBubbleY {
             bubbleY = max(minBubbleY, aboveY)
         } else if belowY >= minBubbleY {
             bubbleY = min(maxBubbleY, belowY)
@@ -421,7 +537,7 @@ final class CatWindowController {
             width: catScreenRect.width,
             height: catScreenRect.height
         )
-        bubbleView.frame = NSRect(
+        bubbleView?.frame = NSRect(
             x: bubbleScreenRect.minX - unionRect.minX,
             y: bubbleScreenRect.minY - unionRect.minY,
             width: bubbleScreenRect.width,

@@ -1,6 +1,6 @@
 import AppKit
 
-/// Owns Qiaoba's companion panels and services (KimiChat, QuickNote, AppLauncher,
+/// Owns Qiaoba's companion panels and services (KimiChat, QuickNote,
 /// HealthCenter, QuickHub, StatusBar) plus transient reminder/pomodoro/whisper bubbles.
 @MainActor
 final class CompanionExperienceCoordinator {
@@ -36,14 +36,12 @@ final class CompanionExperienceCoordinator {
 
     let kimiService = KimiCodeService()
     let notesService = AppleNotesService()
-    let appShortcutStore = AppShortcutStore()
     let healthCenterManager = HealthCenterManager()
     private let systemActivityMonitor = SystemActivityMonitor()
 
     private let context: Context
     private var kimiWindowController: KimiChatWindowController!
     private var quickNotePanelController: QuickNotePanelController!
-    private var appLauncherPanelController: AppLauncherPanelController!
     private var healthDashboardPanelController: HealthDashboardPanelController!
     private var quickHubPanelController: CatQuickHubPanelController!
     private var statusBarController: StatusBarController!
@@ -75,7 +73,6 @@ final class CompanionExperienceCoordinator {
             }
         )
         quickNotePanelController = QuickNotePanelController(notesService: notesService)
-        appLauncherPanelController = AppLauncherPanelController(store: appShortcutStore)
         healthDashboardPanelController = HealthDashboardPanelController(manager: healthCenterManager)
         quickHubPanelController = CatQuickHubPanelController(
             actions: makeQuickHubActions(),
@@ -106,9 +103,6 @@ final class CompanionExperienceCoordinator {
         }
         quickNotePanelController.onNoteCreated = { [weak self] record in
             self?.handleQuickNoteCreated(record)
-        }
-        appLauncherPanelController.onAppLaunched = { [weak self] _ in
-            self?.quickHubPanelController.hide()
         }
 
         applySettings(context.settings())
@@ -148,11 +142,6 @@ final class CompanionExperienceCoordinator {
     func openQuickNote() {
         quickHubPanelController.hide()
         quickNotePanelController.show(relativeTo: context.currentCatScreenFrame())
-    }
-
-    func openAppLauncher() {
-        quickHubPanelController.hide()
-        appLauncherPanelController.show(relativeTo: context.currentCatScreenFrame())
     }
 
     func openHealthCenter() {
@@ -218,7 +207,6 @@ final class CompanionExperienceCoordinator {
         QuickHubActions(
             onOpenKimi: { [weak self] in self?.openKimiChat() },
             onOpenQuickNote: { [weak self] in self?.openQuickNote() },
-            onOpenAppLauncher: { [weak self] in self?.openAppLauncher() },
             onOpenHealthCenter: { [weak self] in self?.openHealthCenter() },
             onTogglePomodoro: { [weak self] in self?.healthCenterManager.togglePomodoro() },
             onPetCat: { [weak self] in self?.context.onPetCat() },
@@ -231,31 +219,13 @@ final class CompanionExperienceCoordinator {
             onToggleQuickHub: { [weak self] in self?.toggleQuickHub() },
             onOpenKimi: { [weak self] in self?.openKimiChat() },
             onOpenQuickNote: { [weak self] in self?.openQuickNote() },
-            onOpenAppLauncher: { [weak self] in self?.openAppLauncher() },
             onOpenHealthCenter: { [weak self] in self?.openHealthCenter() },
             onTogglePomodoro: { [weak self] in self?.healthCenterManager.togglePomodoro() },
             onTriggerReminder: { [weak self] kind in self?.healthCenterManager.triggerNow(kind) },
-            onLaunchShortcutID: { [weak self] id in self?.launchShortcut(id: id) },
-            shortcutItemsProvider: { [weak self] in self?.statusBarShortcutItems() ?? [] },
             onBringCatToFront: { [weak self] in self?.context.onBringCatToFront() },
             onOpenSettings: { [weak self] in self?.context.onShowSettings() },
             onQuit: { NSApplication.shared.terminate(nil) }
         )
-    }
-
-    private func statusBarShortcutItems() -> [StatusBarShortcutItem] {
-        appShortcutStore.shortcuts.map { shortcut in
-            StatusBarShortcutItem(
-                id: shortcut.id,
-                name: shortcut.name,
-                icon: appShortcutStore.icon(for: shortcut)
-            )
-        }
-    }
-
-    private func launchShortcut(id: UUID) {
-        guard let shortcut = appShortcutStore.shortcuts.first(where: { $0.id == id }) else { return }
-        _ = appShortcutStore.launch(shortcut)
     }
 
     private func handleKimiThinkingStateChanged(_ thinking: Bool) {
@@ -343,6 +313,8 @@ final class CompanionExperienceCoordinator {
         }
     }
 
+    var onSystemSuspensionChanged: ((Bool) -> Void)?
+
     private func handleHealthSuspensionChanged(_ isSuspended: Bool) {
         if isSuspended {
             dismissedBubbleForSuspension = transientBubbleKind != nil
@@ -362,6 +334,7 @@ final class CompanionExperienceCoordinator {
             }
             dismissedBubbleForSuspension = false
         }
+        onSystemSuspensionChanged?(isSuspended)
         context.onSyncBehaviorDirectorGate()
     }
 
@@ -589,7 +562,6 @@ final class CompanionExperienceCoordinator {
         case .openPanel(let panel):
             switch panel {
             case .note: openQuickNote()
-            case .launcher: openAppLauncher()
             case .health: openHealthCenter()
             case .settings: context.onShowSettings()
             case .quickHub: toggleQuickHub()
@@ -600,8 +572,7 @@ final class CompanionExperienceCoordinator {
             if let launchedName = launchAppMatching(query) {
                 return "打开 \(launchedName)"
             }
-            openAppLauncher()
-            return "未匹配「\(query)」，已打开启动台"
+            return "未找到应用「\(query)」"
         }
     }
 
@@ -610,15 +581,7 @@ final class CompanionExperienceCoordinator {
         guard !trimmed.isEmpty else { return nil }
         let lower = trimmed.lowercased()
 
-        // 1. Check user's configured AppShortcutStore first.
-        if let shortcut = appShortcutStore.shortcuts.first(where: {
-            $0.name.lowercased().contains(lower) || lower.contains($0.name.lowercased())
-        }) {
-            _ = appShortcutStore.launch(shortcut)
-            return shortcut.name
-        }
-
-        // 2. Fallback to common macOS app aliases / /Applications match.
+        // Check common macOS app aliases / /Applications match.
         let aliasMap: [String: String] = [
             "微信": "WeChat", "wechat": "WeChat",
             "备忘录": "Notes", "notes": "Notes",

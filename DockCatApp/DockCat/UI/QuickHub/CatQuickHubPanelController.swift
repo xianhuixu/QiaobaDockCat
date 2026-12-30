@@ -4,7 +4,6 @@ import SwiftUI
 struct QuickHubActions {
     var onOpenKimi: () -> Void
     var onOpenQuickNote: () -> Void
-    var onOpenAppLauncher: () -> Void
     var onOpenHealthCenter: () -> Void
     var onTogglePomodoro: () -> Void
     var onPetCat: () -> Void
@@ -13,7 +12,6 @@ struct QuickHubActions {
     init(
         onOpenKimi: @escaping () -> Void = {},
         onOpenQuickNote: @escaping () -> Void = {},
-        onOpenAppLauncher: @escaping () -> Void = {},
         onOpenHealthCenter: @escaping () -> Void = {},
         onTogglePomodoro: @escaping () -> Void = {},
         onPetCat: @escaping () -> Void = {},
@@ -21,7 +19,6 @@ struct QuickHubActions {
     ) {
         self.onOpenKimi = onOpenKimi
         self.onOpenQuickNote = onOpenQuickNote
-        self.onOpenAppLauncher = onOpenAppLauncher
         self.onOpenHealthCenter = onOpenHealthCenter
         self.onTogglePomodoro = onTogglePomodoro
         self.onPetCat = onPetCat
@@ -33,7 +30,7 @@ struct QuickHubActions {
 final class CatQuickHubPanelController: NSObject {
     private let actions: QuickHubActions
     private let healthManager: HealthCenterManager
-    private let panelSize = NSSize(width: 454, height: 103)
+    private let panelSize = NSSize(width: 374, height: 103)
     private var panel: CatQuickHubPanel?
 
     private var localClickMonitor: Any?
@@ -144,11 +141,10 @@ final class CatQuickHubPanelController: NSObject {
             ?? NSScreen.main
             ?? NSScreen.screens.first
         let visible = screen?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
-        // Compensate for transparent headroom inside the 640x640 sprite canvas (~30% after paw sink)
-        // plus the 12pt transparent outer shadow margin of the QuickHub panel.
-        let canvasHeadroom = catFrame.height * 0.30
-        let panelBottomPad: CGFloat = 12
-        let desiredGap: CGFloat = 4
+        // `catFrame` is Qiaoba's exact visible (opaque) screen rect with transparent canvas headroom
+        // already trimmed. Compensate only for the 12pt outer shadow padding of the QuickHub panel.
+        let panelShadowPad: CGFloat = 12
+        let desiredGap: CGFloat = 6
 
         let minX = visible.minX + 8
         let maxX = max(minX, visible.maxX - size.width - 8)
@@ -156,8 +152,8 @@ final class CatQuickHubPanelController: NSObject {
 
         let minY = visible.minY + 8
         let maxY = max(minY, visible.maxY - size.height - 8)
-        let above = catFrame.maxY - canvasHeadroom - panelBottomPad + desiredGap
-        let below = catFrame.minY - desiredGap - size.height + panelBottomPad
+        let above = catFrame.maxY + desiredGap - panelShadowPad
+        let below = catFrame.minY - desiredGap - size.height + panelShadowPad
         let y: CGFloat
         if above <= maxY {
             y = max(minY, above)
@@ -257,7 +253,7 @@ private struct CatQuickHubView: View {
                     .padding(.horizontal, 14)
                     .padding(.vertical, 12)
             }
-            .frame(width: 430, height: 79)
+            .frame(width: 350, height: 79)
             .shadow(
                 color: .black.opacity(colorScheme == .dark ? 0.34 : 0.14),
                 radius: 10,
@@ -266,7 +262,7 @@ private struct CatQuickHubView: View {
             )
         }
         .padding(12)
-        .frame(width: 454, height: 103)
+        .frame(width: 374, height: 103)
     }
 
     private var actionRow: some View {
@@ -287,15 +283,6 @@ private struct CatQuickHubView: View {
             ) {
                 onDismiss()
                 actions.onOpenQuickNote()
-            }
-
-            QuickHubActionButton(
-                title: "快捷软件",
-                systemImage: "square.grid.2x2.fill",
-                tint: Color(red: 0.50, green: 0.38, blue: 0.90)
-            ) {
-                onDismiss()
-                actions.onOpenAppLauncher()
             }
 
             QuickHubActionButton(

@@ -77,7 +77,6 @@ enum QiaobaActionKind: String, Codable, CaseIterable, Sendable {
 
 enum QiaobaPanelKind: String, Codable, CaseIterable, Sendable {
     case note
-    case launcher
     case health
     case settings
     case quickHub
@@ -85,7 +84,6 @@ enum QiaobaPanelKind: String, Codable, CaseIterable, Sendable {
     var badgeTitle: String {
         switch self {
         case .note: return "打开速记"
-        case .launcher: return "打开快捷启动台"
         case .health: return "打开健康中心"
         case .settings: return "打开设置"
         case .quickHub: return "打开快捷舱"
@@ -96,7 +94,6 @@ enum QiaobaPanelKind: String, Codable, CaseIterable, Sendable {
         let key = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         switch key {
         case "note", "notes", "quicknote", "备忘录", "速记": return .note
-        case "launcher", "apps", "applauncher", "启动台", "软件": return .launcher
         case "health", "healthcenter", "健康", "健康中心": return .health
         case "settings", "setting", "偏好", "设置": return .settings
         case "hub", "quickhub", "快捷舱": return .quickHub
@@ -273,7 +270,7 @@ enum QiaobaCommandParser {
     [[QIAOBA:checkin=water|movement|eyeRest|neckStretch|postureBreath]]
     [[QIAOBA:remind=water|movement|eyeRest|neckStretch|postureBreath]]
     [[QIAOBA:note=标题|正文]]
-    [[QIAOBA:panel=note|launcher|health|settings]]
+    [[QIAOBA:panel=note|health|settings]]
     [[QIAOBA:open_app=软件名称]]
     2. 如果用户只是普通聊天、技术问答或写代码，严禁输出任何 [[QIAOBA:...]] 标签，正常回答即可。
     [用户输入如下]

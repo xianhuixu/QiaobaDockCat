@@ -27,14 +27,17 @@ final class PoseRenderer: @unchecked Sendable {
     private let fileManager: FileManager
     private let pack: CatAssetPack
     private let fallbackPack: CatAssetPack?
-    private let predecodeQueue = DispatchQueue(label: "com.lion.QiaobaDockCat.predecode", qos: .utility)
+    private let predecodeQueue = DispatchQueue(label: "com.lion.QiaobaDockCat.predecode", qos: .userInitiated)
     private let stateLock = NSLock()
-    private var _targetMaxPixelSize: Int = 360
+    private var _targetMaxPixelSize: Int = 320
+    private var decodeGeneration: UInt64 = 0
     private var walkAnimationCache: SpriteAnimation?
+    private var animationURLCache: [String: [URL]] = [:]
+    private var inFlightCompletions: [String: [(Bool, @MainActor @Sendable (SpriteAnimation?) -> Void)]] = [:]
     private let animationCache: NSCache<NSString, SpriteAnimationBox> = {
         let cache = NSCache<NSString, SpriteAnimationBox>()
         cache.countLimit = 3
-        cache.totalCostLimit = 8 * 1024 * 1024  // 8 MB hard bitmap budget
+        cache.totalCostLimit = 16 * 1024 * 1024
         return cache
     }()
 
@@ -42,6 +45,13 @@ final class PoseRenderer: @unchecked Sendable {
         self.pack = pack
         self.fallbackPack = fallbackPack
         self.fileManager = fileManager
+        updateAnimationCacheBudget(forMaxPixelSize: _targetMaxPixelSize)
+    }
+
+    private func updateAnimationCacheBudget(forMaxPixelSize maxPx: Int) {
+        let maxClipBytes = maxPx * maxPx * 4 * 18
+        animationCache.countLimit = 3
+        animationCache.totalCostLimit = max(16 * 1024 * 1024, maxClipBytes * 2 + 2 * 1024 * 1024)
     }
 
     var logicalCanvasSize: CGSize? {
@@ -61,14 +71,16 @@ final class PoseRenderer: @unchecked Sendable {
         let maxSide = max(canvas.width, canvas.height)
         let scale = CGFloat(max(1, min(100, scalePercent)) / 100.0)
         let desiredPx = Int(ceil(maxSide * scale * max(1.0, backingScale)))
-        // Snap to 64px buckets in [256, 512] so tiny scale tweaks don't thrash cache.
-        let bucketed = min(512, max(256, ((desiredPx + 63) / 64) * 64))
+        // Snap to 32px buckets in [192, 384] so tiny scale tweaks don't thrash cache while capping RAM.
+        let bucketed = min(384, max(192, ((desiredPx + 31) / 32) * 32))
 
         stateLock.lock()
         let changed = (bucketed != _targetMaxPixelSize)
         if changed {
             _targetMaxPixelSize = bucketed
+            decodeGeneration &+= 1
             walkAnimationCache = nil
+            updateAnimationCacheBudget(forMaxPixelSize: bucketed)
         }
         stateLock.unlock()
 
@@ -78,14 +90,19 @@ final class PoseRenderer: @unchecked Sendable {
     }
 
     func clearVolatileCaches() {
+        stateLock.lock()
+        decodeGeneration &+= 1
+        stateLock.unlock()
         animationCache.removeAllObjects()
     }
 
     func clearAllCaches() {
-        animationCache.removeAllObjects()
         stateLock.lock()
+        decodeGeneration &+= 1
         walkAnimationCache = nil
+        animationURLCache.removeAll()
         stateLock.unlock()
+        animationCache.removeAllObjects()
     }
 
     func firstImage(for pose: PoseKind) -> NSImage? {
@@ -201,6 +218,153 @@ final class PoseRenderer: @unchecked Sendable {
         return nil
     }
 
+    func cachedNamedAnimation(_ name: String, loops: Bool = true) -> SpriteAnimation? {
+        if name == "walk" {
+            stateLock.lock()
+            let cachedWalk = walkAnimationCache
+            stateLock.unlock()
+            guard var walk = cachedWalk else { return nil }
+            walk.loops = loops
+            return walk
+        }
+        let cacheKey = "\(pack.id)|\(name)" as NSString
+        guard let cached = animationCache.object(forKey: cacheKey) else { return nil }
+        var anim = cached.animation
+        anim.loops = loops
+        return anim
+    }
+
+    func hasNamedAnimation(_ name: String) -> Bool {
+        if !animationFrameURLs(in: pack, named: name).isEmpty {
+            return true
+        }
+        if let fallbackPack, !animationFrameURLs(in: fallbackPack, named: name).isEmpty {
+            return true
+        }
+        return false
+    }
+
+    func firstFrameOfNamedAnimation(_ name: String) -> (image: NSImage, cgImage: CGImage, sourceSize: CGSize)? {
+        if let url = animationFrameURLs(in: pack, named: name).first,
+           let (image, cg, _) = decodeImageWithCost(at: url, in: pack) {
+            return (image, cg, logicalCanvasSize ?? image.size)
+        }
+        if let fallbackPack,
+           let url = animationFrameURLs(in: fallbackPack, named: name).first,
+           let (image, cg, _) = decodeImageWithCost(at: url, in: fallbackPack) {
+            return (image, cg, logicalCanvasSize ?? image.size)
+        }
+        return nil
+    }
+
+    func loadNamedAnimationAsync(
+        _ name: String,
+        loops: Bool = true,
+        completion: @escaping @MainActor @Sendable (SpriteAnimation?) -> Void
+    ) {
+        if let cached = cachedNamedAnimation(name, loops: loops) {
+            Task { @MainActor in
+                completion(cached)
+            }
+            return
+        }
+
+        let keyString = "\(pack.id)|\(name)"
+        stateLock.lock()
+        let shouldStart: Bool
+        if var existing = inFlightCompletions[keyString] {
+            existing.append((loops, completion))
+            inFlightCompletions[keyString] = existing
+            shouldStart = false
+        } else {
+            inFlightCompletions[keyString] = [(loops, completion)]
+            shouldStart = true
+        }
+        let generation = decodeGeneration
+        stateLock.unlock()
+
+        guard shouldStart else { return }
+
+        predecodeQueue.async { [weak self] in
+            guard let self else { return }
+            let decoded: SpriteAnimation?
+            if name == "walk" {
+                let (frames, cgFrames, _) = self.framesForAnimation(in: self.pack, named: "walk")
+                if !frames.isEmpty {
+                    let fps = self.pack.manifest.animations.walk.fps
+                    decoded = SpriteAnimation(frames: frames, cgFrames: cgFrames, fps: max(fps, 0.5), loops: true)
+                } else if let fallbackPack = self.fallbackPack {
+                    let (fbFrames, fbCGs, _) = self.framesForAnimation(in: fallbackPack, named: "walk")
+                    if !fbFrames.isEmpty {
+                        let fps = fallbackPack.manifest.animations.walk.fps
+                        decoded = SpriteAnimation(frames: fbFrames, cgFrames: fbCGs, fps: max(fps, 0.5), loops: true)
+                    } else {
+                        decoded = nil
+                    }
+                } else {
+                    decoded = nil
+                }
+            } else {
+                let (frames, cgFrames, totalBytes) = self.framesForAnimation(in: self.pack, named: name)
+                if !frames.isEmpty {
+                    let fps = self.pack.manifest.animations.animation(named: name)?.fps ?? 8.0
+                    let anim = SpriteAnimation(frames: frames, cgFrames: cgFrames, fps: max(fps, 0.5), loops: true)
+                    decoded = anim
+                    self.stateLock.lock()
+                    let isCurrent = (generation == self.decodeGeneration)
+                    self.stateLock.unlock()
+                    if isCurrent {
+                        self.animationCache.setObject(
+                            SpriteAnimationBox(anim, estimatedBytes: totalBytes),
+                            forKey: keyString as NSString,
+                            cost: totalBytes
+                        )
+                    }
+                } else if let fallbackPack = self.fallbackPack {
+                    let (fbFrames, fbCGs, fbBytes) = self.framesForAnimation(in: fallbackPack, named: name)
+                    if !fbFrames.isEmpty {
+                        let fps = fallbackPack.manifest.animations.animation(named: name)?.fps ?? 8.0
+                        let anim = SpriteAnimation(frames: fbFrames, cgFrames: fbCGs, fps: max(fps, 0.5), loops: true)
+                        decoded = anim
+                        self.stateLock.lock()
+                        let isCurrent = (generation == self.decodeGeneration)
+                        self.stateLock.unlock()
+                        if isCurrent {
+                            self.animationCache.setObject(
+                                SpriteAnimationBox(anim, estimatedBytes: fbBytes),
+                                forKey: keyString as NSString,
+                                cost: fbBytes
+                            )
+                        }
+                    } else {
+                        decoded = nil
+                    }
+                } else {
+                    decoded = nil
+                }
+            }
+
+            self.stateLock.lock()
+            if name == "walk", let decoded, generation == self.decodeGeneration {
+                self.walkAnimationCache = decoded
+            }
+            let callbacks = self.inFlightCompletions.removeValue(forKey: keyString) ?? []
+            self.stateLock.unlock()
+
+            guard !callbacks.isEmpty else { return }
+            Task { @MainActor in
+                for (requestedLoops, cb) in callbacks {
+                    if var anim = decoded {
+                        anim.loops = requestedLoops
+                        cb(anim)
+                    } else {
+                        cb(nil)
+                    }
+                }
+            }
+        }
+    }
+
     func namedAnimation(_ name: String, loops: Bool = true) -> SpriteAnimation? {
         if name == "walk" {
             var walk = animationFrames(\.walk)
@@ -238,45 +402,10 @@ final class PoseRenderer: @unchecked Sendable {
     /// Lightweight asynchronous pre-decode (keep startup list minimal, e.g. ["walk", "idle"]).
     func predecodeAnimations(_ names: [String]) {
         for name in names {
-            if name == "walk" {
-                predecodeQueue.async { [weak self] in
-                    _ = self?.animationFrames(\.walk)
-                }
+            if cachedNamedAnimation(name, loops: true) != nil {
                 continue
             }
-            let keyString = "\(pack.id)|\(name)"
-            if animationCache.object(forKey: keyString as NSString) != nil {
-                continue
-            }
-            predecodeQueue.async { [weak self] in
-                guard let self else { return }
-                let (frames, cgFrames, totalBytes) = self.framesForAnimation(in: self.pack, named: name)
-                let resolvedFrames: [NSImage]
-                let resolvedCGs: [CGImage]
-                let resolvedBytes: Int
-                let fps: Double
-                if !frames.isEmpty {
-                    resolvedFrames = frames
-                    resolvedCGs = cgFrames
-                    resolvedBytes = totalBytes
-                    fps = self.pack.manifest.animations.animation(named: name)?.fps ?? 8.0
-                } else if let fallbackPack = self.fallbackPack {
-                    let (fbFrames, fbCGs, fbBytes) = self.framesForAnimation(in: fallbackPack, named: name)
-                    resolvedFrames = fbFrames
-                    resolvedCGs = fbCGs
-                    resolvedBytes = fbBytes
-                    fps = fallbackPack.manifest.animations.animation(named: name)?.fps ?? 8.0
-                } else {
-                    return
-                }
-                guard !resolvedFrames.isEmpty else { return }
-                let anim = SpriteAnimation(frames: resolvedFrames, cgFrames: resolvedCGs, fps: max(fps, 0.5), loops: true)
-                self.animationCache.setObject(
-                    SpriteAnimationBox(anim, estimatedBytes: resolvedBytes),
-                    forKey: keyString as NSString,
-                    cost: resolvedBytes
-                )
-            }
+            loadNamedAnimationAsync(name, loops: true) { _ in }
         }
     }
 
@@ -292,12 +421,33 @@ final class PoseRenderer: @unchecked Sendable {
     // MARK: - Retina-budgeted ImageIO decoding
 
     private func animationFrameURLs(in pack: CatAssetPack, named name: String) -> [URL] {
+        let cacheKey = "\(pack.rootURL.path)|\(name)"
+        stateLock.lock()
+        if let cached = animationURLCache[cacheKey] {
+            stateLock.unlock()
+            return cached
+        }
+        stateLock.unlock()
+
+        let resolved: [URL]
         if let manifestFrames = pack.manifest.animations.animation(named: name)?.frames, !manifestFrames.isEmpty {
             let urls = manifestFrames.map { pack.url(for: $0) }.filter { fileManager.fileExists(atPath: $0.path) }
             if !urls.isEmpty {
-                return urls
+                resolved = urls
+            } else {
+                resolved = scanAnimationDirectoryURLs(in: pack, named: name)
             }
+        } else {
+            resolved = scanAnimationDirectoryURLs(in: pack, named: name)
         }
+
+        stateLock.lock()
+        animationURLCache[cacheKey] = resolved
+        stateLock.unlock()
+        return resolved
+    }
+
+    private func scanAnimationDirectoryURLs(in pack: CatAssetPack, named name: String) -> [URL] {
         let directoryURL = pack.animationDirectoryURL(named: name)
         guard let urls = try? fileManager.contentsOfDirectory(
             at: directoryURL,
@@ -378,7 +528,7 @@ final class PoseRenderer: @unchecked Sendable {
             space: colorSpace,
             bitmapInfo: bitmapInfo
         ) {
-            ctx.interpolationQuality = .high
+            ctx.interpolationQuality = .medium
             ctx.draw(rawCG, in: CGRect(x: 0, y: 0, width: dstW, height: dstH))
             finalCG = ctx.makeImage() ?? rawCG
         } else {

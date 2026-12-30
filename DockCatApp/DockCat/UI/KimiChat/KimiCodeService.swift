@@ -7,6 +7,7 @@ final class KimiCodeService: ObservableObject {
     nonisolated static let workingDirectoryDefaultsKey = "kimiChat.workingDirectory"
     nonisolated static let cliPathDefaultsKey = "kimiChat.cliPath"
     nonisolated static let preferredWorkingDirectory = "/Users/lion/Desktop/Vibe Coding/dockcat"
+    private static let maxRetainedMessages = 200
 
     @Published var messages: [KimiChatMessage] = []
     @Published var isRunning: Bool = false
@@ -76,6 +77,7 @@ final class KimiCodeService: ObservableObject {
                 executedBadges: badges
             )
         )
+        trimMessagesIfNeeded()
         if !isRunning {
             statusText = badges.isEmpty ? "就绪" : "已指挥乔巴"
         }
@@ -97,6 +99,7 @@ final class KimiCodeService: ObservableObject {
                     executedBadges: badges
                 )
             )
+            trimMessagesIfNeeded()
             if !isRunning {
                 statusText = badges.isEmpty ? "就绪" : "已指挥乔巴"
             }
@@ -233,6 +236,7 @@ final class KimiCodeService: ObservableObject {
         exitWasSignaled = false
         runErrorMessage = nil
         messages.append(placeholder)
+        trimMessagesIfNeeded()
         isRunning = true
         statusText = "正在思考…"
         notifyThinking(true)
@@ -379,8 +383,23 @@ final class KimiCodeService: ObservableObject {
         "'" + value.replacingOccurrences(of: "'", with: "'\\''") + "'"
     }
 
+    private func trimMessagesIfNeeded() {
+        var excess = messages.count - Self.maxRetainedMessages
+        guard excess > 0 else { return }
+        var index = 0
+        while excess > 0 && index < messages.count {
+            if let activeID = assistantMessageID, messages[index].id == activeID {
+                index += 1
+                continue
+            }
+            messages.remove(at: index)
+            excess -= 1
+        }
+    }
+
     private func reportImmediateError(_ text: String, status: String) {
         messages.append(KimiChatMessage(role: .error, text: text))
+        trimMessagesIfNeeded()
         isRunning = false
         statusText = status
         notifyThinking(false)
@@ -388,6 +407,7 @@ final class KimiCodeService: ObservableObject {
 
     private func appendOperationalError(_ text: String, status: String) {
         messages.append(KimiChatMessage(role: .error, text: text))
+        trimMessagesIfNeeded()
         if !isRunning {
             statusText = status
             notifyThinking(false)
@@ -558,6 +578,7 @@ final class KimiCodeService: ObservableObject {
 
             if let failureText {
                 messages.append(KimiChatMessage(role: .error, text: failureText))
+                trimMessagesIfNeeded()
             }
 
             if didFail {
